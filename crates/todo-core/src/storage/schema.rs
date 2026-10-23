@@ -164,5 +164,39 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    if version < 8 {
+        // 密码条目：独立的表，不与 tasks 混在一起，也不进入任务回收站。
+        //
+        // 密码字段按用户决策以明文保存（与其它本地数据一致），不做加密；
+        // 名称/账号/分类/备注/地址同样明文，便于直接做关键字搜索。
+        //
+        // 分类是自由文本，不建独立的分类表；这里给 category 建索引，
+        // 供分类筛选与 GROUP BY 聚合使用。
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS password_entries (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                username TEXT,
+                password TEXT NOT NULL,
+                category TEXT,
+                note TEXT,
+                url TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                CHECK (length(trim(name)) BETWEEN 1 AND 200),
+                CHECK (length(password) BETWEEN 1 AND 500)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_password_entries_category
+            ON password_entries(category);
+
+            INSERT INTO schema_migrations (version) VALUES (8);
+            "
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

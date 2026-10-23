@@ -10,6 +10,10 @@ use crate::models::task::{
     Task, TaskStatus, CreateTaskInput, TaskQuery, TaskPage, DailyActivity, ActivityItem,
     BreakdownBucket, TaskStats,
 };
+use crate::models::password::{
+    PasswordEntry, CreatePasswordInput, UpdatePasswordInput, PasswordQuery, PasswordPage,
+    PasswordCategory,
+};
 use crate::storage::schema;
 
 /// 日历每天最多附带多少条任务摘要（供格子内缩略展示 + 悬停提示）。
@@ -22,6 +26,16 @@ const TASK_COLUMNS: &str = "id, project_id, title, description, status, priority
 
 /// 回收站用：附件是粘贴图片的 base64，可能几百 KB，列表不展示图片就不取它
 const TASK_COLUMNS_WITHOUT_ATTACHMENTS: &str = "id, project_id, title, description, status, priority, due_date, completed_at, started_at, deleted_at, NULL AS attachments, time_spent, sort_order, created_at, updated_at";
+
+/// 密码行的标准列清单。`map_password` 依赖这个顺序，新增字段时**只改这里**，
+/// 并把 `map_password` 的索引对应上。
+const PASSWORD_COLUMNS: &str = "id, name, username, password, category, note, url, created_at, updated_at";
+
+/// 密码记录的最大长度限制（与 schema 里的 CHECK 约束保持一致）。
+const PASSWORD_NAME_MAX: usize = 200;
+const PASSWORD_SECRET_MAX: usize = 500;
+const PASSWORD_CATEGORY_MAX: usize = 50;
+const PASSWORD_URL_MAX: usize = 500;
 
 /// 由「起点」与完成时刻推导耗时（分钟）。
 ///
@@ -49,6 +63,60 @@ fn push_keyword_filter(sql: &mut String, count_sql: &mut String, keyword: Option
             sql.push_str(&cond);
             count_sql.push_str(&cond);
         }
+    }
+}
+
+/// 密码条目的名称：去首尾空白 + 必填 + 长度上限。
+fn normalize_password_name(raw: &str) -> Result<String> {
+    let name = raw.trim().to_string();
+    if name.is_empty() {
+        return Err(TodoError::ValidationError("名称不能为空".into()));
+    }
+    if name.chars().count() > PASSWORD_NAME_MAX {
+        return Err(TodoError::ValidationError(format!(
+            "名称不能超过 {} 个字符",
+            PASSWORD_NAME_MAX
+        )));
+    }
+    Ok(name)
+}
+
+/// 密码本体：必填，但**刻意不做 trim** —— 密码首尾的空格是有意义的，
+/// 不能被静默改掉。
+fn normalize_password_secret(raw: &str) -> Result<String> {
+    if raw.is_empty() {
+        return Err(TodoError::ValidationError("密码不能为空".into()));
+    }
+    if raw.chars().count() > PASSWORD_SECRET_MAX {
+        return Err(TodoError::ValidationError(format!(
+            "密码不能超过 {} 个字符",
+            PASSWORD_SECRET_MAX
+        )));
+    }
+    Ok(raw.to_string())
+}
+
+/// 可选的单行文本字段（账号 / 分类 / 地址）：去首尾空白，空串 → None，超长报错。
+fn normalize_optional_text(raw: Option<String>, max: usize, label: &str) -> Result<Option<String>> {
+    let Some(s) = raw else { return Ok(None) };
+    let t = s.trim().to_string();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if t.chars().count() > max {
+        return Err(TodoError::ValidationError(format!(
+            "{}不能超过 {} 个字符",
+            label, max
+        )));
+    }
+    Ok(Some(t))
+}
+
+/// 备注：保留原文（含换行），只用 trim 判断是否为空；空串 → None。
+fn normalize_optional_note(raw: Option<String>) -> Option<String> {
+    match raw {
+        Some(s) if !s.trim().is_empty() => Some(s),
+        _ => None,
     }
 }
 
@@ -253,6 +321,20 @@ impl Database {
         ).map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => TodoError::NotFound(format!("Task {} not found", id)),
             _ => e.into()
+        })
+    }
+
+    fn map_password(row: &Row) -> rusqlite::Result<PasswordEntry> {
+        Ok(PasswordEntry {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            username: row.get(2)?,
+            password: row.get(3)?,
+            category: row.get(4)?,
+            note: row.get(5)?,
+            url: row.get(6)?,
+            created_at: row.get(7)?,
+            updated_at: row.get(8)?,
         })
     }
 
@@ -765,6 +847,204 @@ impl Database {
         )?;
         Ok(v)
     }
+
+    // ---------- 密码记录 ----------
+
+    /// 按 id 取一条密码记录；不存在返回 NotFound。
+    pub fn get_password(&self, id: &str) -> Result<PasswordEntry> {
+        self.conn
+            .query_row(
+                &format!("SELECT {} FROM password_entries WHERE id = ?1", PASSWORD_COLUMNS),
+                params![id],
+                Self::map_password,
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    TodoError::NotFound(format!("Password entry {} not found", id))
+                }
+                _ => e.into(),
+            })
+    }
+
+    /// 列出密码记录。
+    ///
+    /// - 关键字模糊匹配 name / username / category / note / url，
+    ///   **刻意不搜 password** —— 免得密码内容被暴露在搜索框里。
+    /// - 分类为 `Some("")` 时只看未分类（category 为 NULL 或空串）。
+    /// - 排序固定为「最近编辑的在前」。
+    pub fn list_passwords(&self, query: PasswordQuery) -> Result<PasswordPage> {
+        let mut sql = format!(
+            "SELECT {} FROM password_entries WHERE 1 = 1",
+            PASSWORD_COLUMNS
+        );
+        let mut count_sql = "SELECT COUNT(*) FROM password_entries WHERE 1 = 1".to_string();
+
+        // 参数按出现顺序绑定；sql 与 count_sql 的占位符顺序完全一致，
+        // 所以两者可以用同一组参数。
+        let mut binds: Vec<String> = Vec::new();
+
+        if let Some(kw) = query.keyword.as_deref().map(str::trim) {
+            if !kw.is_empty() {
+                sql.push_str(
+                    " AND (name LIKE ? OR username LIKE ? OR category LIKE ? OR note LIKE ? OR url LIKE ?)",
+                );
+                count_sql.push_str(
+                    " AND (name LIKE ? OR username LIKE ? OR category LIKE ? OR note LIKE ? OR url LIKE ?)",
+                );
+                // LIKE 的通配符由用户输入拼成，两条语句各用 5 个占位符
+                let pattern = format!("%{}%", kw);
+                for _ in 0..5 {
+                    binds.push(pattern.clone());
+                }
+            }
+        }
+
+        match query.category.as_deref().map(str::trim) {
+            // 空串 = 未分类
+            Some(c) if c.is_empty() => {
+                sql.push_str(" AND (category IS NULL OR category = '')");
+                count_sql.push_str(" AND (category IS NULL OR category = '')");
+            }
+            Some(c) => {
+                sql.push_str(" AND category = ?");
+                count_sql.push_str(" AND category = ?");
+                binds.push(c.to_string());
+            }
+            None => {}
+        }
+
+        // updated_at / created_at 都由 Rust 用同一格式写入，字典序比较安全
+        sql.push_str(" ORDER BY updated_at DESC, created_at DESC");
+
+        let page = query.page.unwrap_or(1).max(1);
+        let page_size = query.page_size.unwrap_or(100).min(200);
+        let offset = (page - 1) * page_size;
+        sql.push_str(&format!(" LIMIT {} OFFSET {}", page_size, offset));
+
+        let total: u64 = self.conn.query_row(
+            &count_sql,
+            rusqlite::params_from_iter(binds.iter()),
+            |row| row.get(0),
+        )?;
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let iter = stmt.query_map(
+            rusqlite::params_from_iter(binds.iter()),
+            Self::map_password,
+        )?;
+
+        let mut items = Vec::new();
+        for entry in iter {
+            items.push(entry?);
+        }
+
+        Ok(PasswordPage {
+            items,
+            total,
+            page,
+            page_size,
+        })
+    }
+
+    /// 新建一条密码记录。
+    pub fn create_password(&self, input: CreatePasswordInput) -> Result<PasswordEntry> {
+        let name = normalize_password_name(&input.name)?;
+        let password = normalize_password_secret(&input.password)?;
+        let username = normalize_optional_text(input.username, PASSWORD_NAME_MAX, "账号")?;
+        let category = normalize_optional_text(input.category, PASSWORD_CATEGORY_MAX, "分类")?;
+        let note = normalize_optional_note(input.note);
+        let url = normalize_optional_text(input.url, PASSWORD_URL_MAX, "地址")?;
+
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+
+        self.conn.execute(
+            "INSERT INTO password_entries (id, name, username, password, category, note, url, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, name, username, password, category, note, url, now, now],
+        )?;
+
+        self.get_password(&id)
+    }
+
+    /// 更新一条密码记录。
+    ///
+    /// `name` / `password`：键不传 = 不修改。`username` / `category` / `note` / `url`：
+    /// 键不传 = 不修改，显式 null = 清空，传值 = 写入。
+    pub fn update_password(&self, id: &str, input: UpdatePasswordInput) -> Result<PasswordEntry> {
+        let existing = self.get_password(id)?;
+
+        let name = match input.name {
+            Some(v) => normalize_password_name(&v)?,
+            None => existing.name,
+        };
+        let password = match input.password {
+            Some(v) => normalize_password_secret(&v)?,
+            None => existing.password,
+        };
+
+        // 外层 Some = 前端显式传了值（Some(None) 即传了 null，表示清空）；
+        // 外层 None = 键没传，保留旧值。
+        let username = match input.username {
+            Some(v) => normalize_optional_text(v, PASSWORD_NAME_MAX, "账号")?,
+            None => existing.username,
+        };
+        let category = match input.category {
+            Some(v) => normalize_optional_text(v, PASSWORD_CATEGORY_MAX, "分类")?,
+            None => existing.category,
+        };
+        let note = match input.note {
+            Some(v) => normalize_optional_note(v),
+            None => existing.note,
+        };
+        let url = match input.url {
+            Some(v) => normalize_optional_text(v, PASSWORD_URL_MAX, "地址")?,
+            None => existing.url,
+        };
+
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE password_entries
+             SET name = ?1, username = ?2, password = ?3, category = ?4, note = ?5, url = ?6, updated_at = ?7
+             WHERE id = ?8",
+            params![name, username, password, category, note, url, now, id],
+        )?;
+
+        self.get_password(id)
+    }
+
+    /// 硬删除一条密码记录（不可恢复，不进任务回收站）。
+    pub fn delete_password(&self, id: &str) -> Result<()> {
+        // 先确认存在，不存在时返回 NotFound 而不是静默成功
+        self.get_password(id)?;
+        self.conn
+            .execute("DELETE FROM password_entries WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// 分类聚合：返回所有已用分类及其记录数（按分类名升序）。
+    ///
+    /// 分类是自由文本，没有独立的分类表；筛选器的数据就来自这里。
+    pub fn list_password_categories(&self) -> Result<Vec<PasswordCategory>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT category, COUNT(*) FROM password_entries
+             WHERE category IS NOT NULL AND TRIM(category) != ''
+             GROUP BY category ORDER BY category ASC",
+        )?;
+
+        let iter = stmt.query_map([], |row| {
+            Ok(PasswordCategory {
+                category: row.get(0)?,
+                count: row.get(1)?,
+            })
+        })?;
+
+        let mut items = Vec::new();
+        for item in iter {
+            items.push(item?);
+        }
+        Ok(items)
+    }
 }
 
 #[cfg(test)]
@@ -1241,6 +1521,364 @@ mod tests {
             4,
             "tasks 表应完好无损"
         );
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    // ---------- 密码记录 ----------
+
+    /// 建一条密码记录的便捷函数
+    fn add_password(
+        db: &Database,
+        name: &str,
+        username: Option<&str>,
+        password: &str,
+        category: Option<&str>,
+        note: Option<&str>,
+        url: Option<&str>,
+    ) -> PasswordEntry {
+        db.create_password(CreatePasswordInput {
+            name: name.into(),
+            username: username.map(str::to_string),
+            password: password.into(),
+            category: category.map(str::to_string),
+            note: note.map(str::to_string),
+            url: url.map(str::to_string),
+        })
+        .expect("create password")
+    }
+
+    /// 六个字段增删改查往返都不丢
+    #[test]
+    fn password_entry_round_trips_through_crud() {
+        let (db, path) = temp_db("password_crud");
+
+        let created = add_password(
+            &db,
+            "公司邮箱",
+            Some("zhangsan@example.com"),
+            "P@ssw0rd",
+            Some("工作"),
+            Some("公司主邮箱\n备用别名"),
+            Some("https://mail.example.com"),
+        );
+        assert_eq!(created.name, "公司邮箱");
+        assert_eq!(created.username.as_deref(), Some("zhangsan@example.com"));
+        assert_eq!(created.password, "P@ssw0rd");
+        assert_eq!(created.category.as_deref(), Some("工作"));
+        assert_eq!(created.note.as_deref(), Some("公司主邮箱\n备用别名"));
+        assert_eq!(created.url.as_deref(), Some("https://mail.example.com"));
+
+        // 读回来应完全一致
+        let fetched = db.get_password(&created.id).expect("get password");
+        assert_eq!(fetched.username, created.username);
+        assert_eq!(fetched.password, created.password);
+        assert_eq!(fetched.note, created.note);
+
+        // 改一项，其余不动
+        let updated = db
+            .update_password(
+                &created.id,
+                UpdatePasswordInput {
+                    name: Some("公司邮箱（主）".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("update password");
+        assert_eq!(updated.name, "公司邮箱（主）");
+        assert_eq!(updated.password, "P@ssw0rd", "没传的字段应保留旧值");
+        assert_eq!(updated.category.as_deref(), Some("工作"));
+
+        // 删除后再查应 NotFound
+        db.delete_password(&created.id).expect("delete password");
+        match db.get_password(&created.id) {
+            Err(TodoError::NotFound(_)) => {}
+            other => panic!("删除后应查不到，实际 {:?}", other),
+        }
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    /// 关键字应命中名称/账号/分类/备注/地址，但**不能**命中密码本身
+    #[test]
+    fn password_search_matches_across_fields() {
+        let (db, path) = temp_db("password_search");
+
+        add_password(
+            &db,
+            "阿里云控制台",
+            Some("aliyun_user"),
+            "s3cret-pw",
+            Some("云服务"),
+            Some("备案主体写公司全称"),
+            Some("https://aliyun.example.net"),
+        );
+        add_password(&db, "微信", Some("wxid_888"), "wx-secret", None, None, None);
+
+        let hits = |kw: &str| {
+            db.list_passwords(PasswordQuery {
+                keyword: Some(kw.into()),
+                ..Default::default()
+            })
+            .expect("list passwords")
+            .items
+        };
+
+        assert_eq!(hits("阿里云").len(), 1, "应命中名称");
+        assert_eq!(hits("aliyun_user").len(), 1, "应命中账号");
+        assert_eq!(hits("云服务").len(), 1, "应命中分类");
+        assert_eq!(hits("备案主体").len(), 1, "应命中备注");
+        assert_eq!(hits("aliyun.example.net").len(), 1, "应命中地址");
+        assert_eq!(
+            hits("s3cret").len(),
+            0,
+            "密码内容不应参与搜索，否则会暴露到搜索框里"
+        );
+        assert_eq!(hits("微信").len(), 1, "应命中第二条记录");
+        assert_eq!(hits("不存在的东西").len(), 0, "不相关关键字不应命中");
+
+        // 纯空格关键字等于不过滤
+        assert_eq!(
+            db.list_passwords(PasswordQuery {
+                keyword: Some("   ".into()),
+                ..Default::default()
+            })
+            .expect("list passwords")
+            .total,
+            2
+        );
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    /// 分类筛选与分类聚合
+    #[test]
+    fn password_category_filter_and_aggregation() {
+        let (db, path) = temp_db("password_category");
+
+        add_password(&db, "A", Some("a"), "pw", Some("工作"), None, None);
+        add_password(&db, "B", Some("b"), "pw", Some("工作"), None, None);
+        add_password(&db, "C", Some("c"), "pw", Some("生活"), None, None);
+        add_password(&db, "D", Some("d"), "pw", None, None, None);
+
+        // 按分类精确筛选
+        let work = db
+            .list_passwords(PasswordQuery {
+                category: Some("工作".into()),
+                ..Default::default()
+            })
+            .expect("list passwords");
+        assert_eq!(work.total, 2, "「工作」分类应有 2 条");
+        assert!(work.items.iter().all(|i| i.category.as_deref() == Some("工作")));
+
+        // 空串 = 未分类
+        let uncategorized = db
+            .list_passwords(PasswordQuery {
+                category: Some("".into()),
+                ..Default::default()
+            })
+            .expect("list passwords");
+        assert_eq!(uncategorized.total, 1, "未分类应有 1 条");
+        assert_eq!(uncategorized.items[0].name, "D");
+
+        // 分类聚合：只列已用分类，count 正确
+        let categories = db.list_password_categories().expect("list categories");
+        assert_eq!(categories.len(), 2, "未分类的记录不应进入分类列表");
+        assert_eq!(categories[0].category, "工作");
+        assert_eq!(categories[0].count, 2);
+        assert_eq!(categories[1].category, "生活");
+        assert_eq!(categories[1].count, 1);
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    /// 名称与密码必填，超长要报错
+    #[test]
+    fn password_validation_rejects_blank_name_or_password() {
+        let (db, path) = temp_db("password_validation");
+
+        let blank_name = db
+            .create_password(CreatePasswordInput {
+                name: "   ".into(),
+                username: None,
+                password: "pw".into(),
+                category: None,
+                note: None,
+                url: None,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(blank_name, TodoError::ValidationError(_)),
+            "空名称应报校验错误，实际 {:?}",
+            blank_name
+        );
+
+        let blank_password = db
+            .create_password(CreatePasswordInput {
+                name: "有名字".into(),
+                username: None,
+                password: "".into(),
+                category: None,
+                note: None,
+                url: None,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(blank_password, TodoError::ValidationError(_)),
+            "空密码应报校验错误，实际 {:?}",
+            blank_password
+        );
+
+        let too_long = db
+            .create_password(CreatePasswordInput {
+                name: "n".repeat(PASSWORD_NAME_MAX + 1),
+                username: None,
+                password: "pw".into(),
+                category: None,
+                note: None,
+                url: None,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(too_long, TodoError::ValidationError(_)),
+            "超长名称应报校验错误，实际 {:?}",
+            too_long
+        );
+
+        // 更新时同样要校验
+        let entry = add_password(&db, "正常", None, "pw", None, None, None);
+        let err = db
+            .update_password(
+                &entry.id,
+                UpdatePasswordInput {
+                    password: Some(String::new()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, TodoError::ValidationError(_)),
+            "更新成空密码应报校验错误，实际 {:?}",
+            err
+        );
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    /// 可空字段的三层语义：键不传 = 保留；显式 null = 清空；传值 = 写入
+    #[test]
+    fn password_update_preserves_or_clears_optional_fields() {
+        let (db, path) = temp_db("password_update");
+
+        let entry = add_password(
+            &db,
+            "原名",
+            Some("user"),
+            "pw",
+            Some("工作"),
+            Some("备注"),
+            Some("https://a.example.com"),
+        );
+
+        // 只传 name：其余字段原样保留
+        let renamed = db
+            .update_password(
+                &entry.id,
+                UpdatePasswordInput {
+                    name: Some("新名".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("rename");
+        assert_eq!(renamed.name, "新名");
+        assert_eq!(renamed.username.as_deref(), Some("user"));
+        assert_eq!(renamed.password, "pw");
+        assert_eq!(renamed.category.as_deref(), Some("工作"));
+        assert_eq!(renamed.note.as_deref(), Some("备注"));
+        assert_eq!(renamed.url.as_deref(), Some("https://a.example.com"));
+
+        // 显式 null：清空可选字段
+        let cleared = db
+            .update_password(
+                &entry.id,
+                UpdatePasswordInput {
+                    username: Some(None),
+                    category: Some(None),
+                    note: Some(None),
+                    url: Some(None),
+                    ..Default::default()
+                },
+            )
+            .expect("clear fields");
+        assert_eq!(cleared.username, None, "显式 null 应清空账号");
+        assert_eq!(cleared.category, None, "显式 null 应清空分类");
+        assert_eq!(cleared.note, None, "显式 null 应清空备注");
+        assert_eq!(cleared.url, None, "显式 null 应清空地址");
+        assert_eq!(cleared.password, "pw", "没传的密码应保留旧值");
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    /// 空串的可选字段应落库为 NULL；密码首尾空格要原样保留
+    #[test]
+    fn password_normalizes_optional_fields() {
+        let (db, path) = temp_db("password_normalize");
+
+        let entry = add_password(
+            &db,
+            "  带空格的名称  ",
+            Some("   "),
+            "  p w  ",
+            Some("  "),
+            Some("   "),
+            Some("  "),
+        );
+
+        assert_eq!(entry.name, "带空格的名称", "名称应去掉首尾空白");
+        assert_eq!(entry.username, None, "空账号应落库为 NULL");
+        assert_eq!(entry.category, None, "空分类应落库为 NULL");
+        assert_eq!(entry.note, None, "空备注应落库为 NULL");
+        assert_eq!(entry.url, None, "空地址应落库为 NULL");
+        assert_eq!(entry.password, "  p w  ", "密码首尾空格是有意义的，不能动");
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    /// 迁移到 version 8 之后，password_entries 表与列都要在
+    #[test]
+    fn schema_migration_creates_password_entries_table() {
+        let (db, path) = temp_db("password_schema");
+
+        assert_eq!(
+            db.schema_version().expect("schema version"),
+            8,
+            "schema 版本应升到 8"
+        );
+
+        let columns: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('password_entries')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("query table info");
+        assert_eq!(columns, 9, "password_entries 应有 9 列");
+
+        let count: u64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM password_entries", [], |row| {
+                row.get(0)
+            })
+            .expect("count rows");
+        assert_eq!(count, 0, "新表初始为空");
 
         drop(db);
         cleanup(&path);

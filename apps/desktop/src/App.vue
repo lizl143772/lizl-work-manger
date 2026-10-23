@@ -14,8 +14,9 @@ import CalendarView from './components/CalendarView.vue';
 import TrashView from './components/TrashView.vue';
 import StatsView from './components/StatsView.vue';
 import SettingsView from './components/SettingsView.vue';
+import PasswordView from './components/PasswordView.vue';
 import GlobalOverlays from './components/GlobalOverlays.vue';
-import { CheckCircle2, ListTodo, CalendarDays, Trash2, BarChart3, Settings } from 'lucide-vue-next';
+import { CheckCircle2, ListTodo, CalendarDays, Trash2, BarChart3, Settings, KeyRound } from 'lucide-vue-next';
 
 const projectStore = useProjectStore();
 const taskStore = useTaskStore();
@@ -63,6 +64,7 @@ onMounted(async () => {
               <Trash2 v-else-if="projectStore.isTrashView" class="w-5 h-5" />
               <BarChart3 v-else-if="projectStore.isStatsView" class="w-5 h-5" />
               <Settings v-else-if="projectStore.isSettingsView" class="w-5 h-5" />
+              <KeyRound v-else-if="projectStore.isPasswordsView" class="w-5 h-5" />
               <ListTodo v-else class="w-5 h-5" />
             </div>
             <h1 class="text-2xl font-bold tracking-tight text-slate-800">{{ projectStore.currentViewName }}</h1>
@@ -87,6 +89,11 @@ onMounted(async () => {
         <!-- Settings View -->
         <main v-else-if="projectStore.isSettingsView" class="flex-1 overflow-hidden flex flex-col bg-slate-50/30">
           <SettingsView />
+        </main>
+
+        <!-- Password View -->
+        <main v-else-if="projectStore.isPasswordsView" class="flex-1 overflow-hidden flex flex-col bg-slate-50/30">
+          <PasswordView />
         </main>
 
         <!-- Task List Area -->

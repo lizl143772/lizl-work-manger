@@ -9,7 +9,8 @@
 主要功能（详见 `README.md` 与截图 `docs/screenshot.png`）：
 
 - 任务管理：待办聚合列表、状态页签（全部/未开始/进行中）、优先级循环切换（无/低/中/高）、右键菜单、Vditor 所见即所得 Markdown 笔记、Ctrl+V 粘贴图片附件、时间规划与自动耗时计算、删除后 5 秒内可撤销
-- 多视图：任务列表、**日历视图**（按天聚合创建/完成活跃度）、**回收站**（软删除任务管理，支持按保留期自动清理）、**统计视图**、**设置视图**、已完成列表
+- 多视图：任务列表、**日历视图**（按天聚合创建/完成活跃度）、**回收站**（软删除任务管理，支持按保留期自动清理）、**统计视图**、**设置视图**、**密码管理**、已完成列表
+- 密码管理：独立的「密码」视图，把账号密码当备忘录记录（名称 / 账号 / 密码 / 分类 / 备注 / 地址），支持关键字搜索、分类筛选、密码显示隐藏与一键复制；**密码在本机以明文保存在 SQLite 里**
 - 项目管理：8 种图标 × 7 种颜色，右键编辑/删除（任务自动移回收件箱），侧栏实时未完成任务数
 - 窗口框架：无边框窗口 + 自定义标题栏、窗口置顶（状态持久化）、380×560 桌面小窗模式（尺寸可在设置页自定义）
 
@@ -34,21 +35,23 @@
 │       ├── App.vue, main.ts, style.css
 │       ├── components/      # Sidebar, TaskList, TaskItem, QuickInput, MiniMode, TitleBar,
 │       │                    # GlobalOverlays, CalendarView, TrashView, StatsView, SettingsView,
-│       │                    # DateRangePicker（HelloWorld.vue 为脚手架遗留）
-│       ├── stores/          # Pinia：taskStore.ts, projectStore.ts, uiStore.ts, settingsStore.ts
+│       │                    # PasswordView, PasswordEditDialog, DateRangePicker（HelloWorld.vue 为脚手架遗留）
+│       ├── stores/          # Pinia：taskStore.ts, projectStore.ts, uiStore.ts, settingsStore.ts,
+│       │                    # passwordStore.ts
 │       ├── lib/             # api.ts（Tauri invoke 封装）、window.ts（置顶/小窗模式）、duration.ts（耗时格式化）
-│       └── types/task.ts    # 与 Rust 模型对应的 TS 类型 + 日期范围/排序等前端常量
+│       └── types/           # task.ts（与 Rust models/task.rs 对应）、password.ts（与 Rust models/password.rs 对应）
+│                            # + 日期范围/排序等前端常量
 ├── crates/todo-core/        # Rust 核心库（无 Tauri 依赖，可独立实例化 Database）
 │   └── src/
 │       ├── lib.rs           # 公共导出
 │       ├── error.rs         # TodoError（thiserror）：DatabaseError/ValidationError/NotFound/Conflict
-│       ├── models/          # task.rs（Task/TaskQuery/DailyActivity/TaskStats 等）, project.rs
+│       ├── models/          # task.rs（Task/TaskQuery/DailyActivity/TaskStats 等）, project.rs, password.rs
 │       └── storage/
 │           ├── db.rs        # Database 结构体，封装所有 SQL 操作
-│           └── schema.rs    # 版本化迁移（schema_migrations 表，当前 version 7）
+│           └── schema.rs    # 版本化迁移（schema_migrations 表，当前 version 8）
 ├── src-tauri/               # Tauri 壳（package name: "lizl-work-manager"）
 │   ├── src/lib.rs           # run()：初始化 Database、注册命令；AppState { db: Mutex<Database>, db_path }
-│   ├── src/commands/        # task_cmd.rs, project_cmd.rs, app_cmd.rs（#[tauri::command] 薄封装）
+│   ├── src/commands/        # task_cmd.rs, project_cmd.rs, app_cmd.rs, password_cmd.rs（#[tauri::command] 薄封装）
 │   ├── capabilities/default.json  # 主窗口权限（窗口控制、shell 等）
 │   └── tauri.conf.json      # 无边框窗口（decorations: false），1000x700（最小 800x600），
 │                            # identifier com.lizl.workmanager
@@ -88,8 +91,9 @@ cargo build
 - **数据库路径**：
   - 开发（`debug_assertions`）：`../data/tasks.dev.db`（相对 src-tauri 工作目录，即仓库根 `data/tasks.dev.db`）
   - 发布：`app_data_dir()/data/tasks.db`
-- **数据库迁移**：`storage/schema.rs` 用 `schema_migrations` 表做线性版本迁移（当前到 **version 7**：v2 attachments、v3 time_spent、v4 完成时间索引、v5 回收站索引、v6 started_at、v7 历史数据回填）。新增 schema 变更时追加一个 `if version < N { ... }` 块，不要修改已有块。
+- **数据库迁移**：`storage/schema.rs` 用 `schema_migrations` 表做线性版本迁移（当前到 **version 8**：v2 attachments、v3 time_spent、v4 完成时间索引、v5 回收站索引、v6 started_at、v7 历史数据回填、v8 password_entries 表）。新增 schema 变更时追加一个 `if version < N { ... }` 块，不要修改已有块。
 - **软删除与回收站**：任务删除是软删除（`deleted_at` 时间戳）。回收站支持恢复（`restore_task`）、单条/全部彻底清除（`purge_task` / `purge_deleted_tasks`）、按保留天数清理过期任务（`purge_expired_deleted_tasks`，应用启动时按设置自动执行，0 = 永久保留）。
+- **密码条目（`password_entries` 表）**：与任务完全独立的表，**不进任务回收站**，删除即硬删除（不可恢复）。分类是自由文本，筛选器的数据来自 `list_password_categories` 的 `GROUP BY` 聚合。密码字段**明文保存**（用户明确选择），因此搜索刻意**不覆盖 password**，只匹配 name / username / category / note / url。密码的显示/隐藏状态只存在前端组件内存里，不落盘。
 - **耗时口径**：`started_at` 在任务首次进入「进行中」时自动打点；完成时由「起点（优先 started_at，其次 due_date）→ completed_at」推导 `time_spent`（分钟）。前端展示耗时优先用时间戳现算（秒级），算不出来才退回分钟数（见 `lib/duration.ts`）。
 - **时间戳格式**：库中时间戳为 RFC3339 UTC，但格式不统一（Rust 侧写 `+00:00` 纳秒精度，前端回写 `Z` 毫秒精度），解析用 `parse_from_rfc3339`，比较时注意边界处理（`types/task.ts` 的 `localDayBounds` 有详细说明）。
 - **默认项目**：首次启动自动创建收件箱（inbox，`is_default = 1`，数据库用部分唯一索引保证只有一个默认项目；活动项目名也有大小写不敏感的唯一索引）。删除项目时任务自动移回收件箱。
@@ -98,13 +102,14 @@ cargo build
 ## 前后端接口约定
 
 - 前端所有后端调用集中在 `apps/desktop/src/lib/api.ts`，通过 `@tauri-apps/api/core` 的 `invoke` 调用；命令参数名用 camelCase（如 `taskId`、`includeArchived`、`retentionDays`），对应 Rust 参数的 snake_case（Tauri 自动转换）。
-- TypeScript 类型（`apps/desktop/src/types/task.ts`）需与 Rust 模型（`crates/todo-core/src/models/`）**手动保持同步** —— 改一侧必须改另一侧。
+- TypeScript 类型需与 Rust 模型（`crates/todo-core/src/models/`）**手动保持同步** —— 改一侧必须改另一侧。类型**按域分文件**：`apps/desktop/src/types/task.ts` ↔ `models/task.rs`、`apps/desktop/src/types/password.ts` ↔ `models/password.rs`。
 - `TaskStatus` 在 Rust 中 `serde(rename_all = "snake_case")`，序列化值为 `'todo' | 'in_progress' | 'completed'`；但 `update_task_status` 命令接收 `String` 并在 Rust 侧 `FromStr` 解析。
 - 错误传递：Rust 侧 `TodoError` 在 `src-tauri/src/commands/mod.rs` 转为 `CommandError { code, message }`（code 为 `VALIDATION_ERROR` / `NOT_FOUND` / `CONFLICT` / `STORAGE_ERROR`），以结构化对象 reject 到前端 Promise。
 - `priority` 是 0–3 的整数（0=无, 1=低, 2=中, 3=高），数据库有 CHECK 约束；`title` 有 1–500 字符的 CHECK 约束。
 - `list_tasks` 接收 `TaskQuery`（项目、状态、创建/完成时间区间、关键字、排序白名单字段、分页），返回 `TaskPage`；统计/日历类接口：`get_task_stats`（当前存量聚合）、`get_daily_activity`（按本地时区自然日聚合，每天最多附带 10 条任务摘要）。时间相关指标由前端基于 `get_daily_activity` 计算，后端不重复实现区间统计。
-- `update_task_details` 的可空字段（description/attachments/due_date/completed_at/started_at/time_spent）是三层语义：键不传 = 不修改，显式传 `null` = 清空，传值 = 写入。Rust 侧用 `Option<Option<T>>` + 自定义反序列化器区分（见 `models/task.rs` 的 `de_nullable`），新增可空字段时沿用同一写法。
+- `update_task_details` 的可空字段（description/attachments/due_date/completed_at/started_at/time_spent）是三层语义：键不传 = 不修改，显式传 `null` = 清空，传值 = 写入。Rust 侧用 `Option<Option<T>>` + 自定义反序列化器区分（见 `models/task.rs` 的 `de_nullable`），新增可空字段时沿用同一写法。密码模块的 `UpdatePasswordInput`（username/category/note/url）沿用同一套语义，复用同一个 `de_nullable`（全 crate 只有 `models/task.rs` 一份实现）。
 - 回收站列表查询不取 `attachments` 列（base64 图片可能几百 KB），见 `db.rs` 的 `TASK_COLUMNS_WITHOUT_ATTACHMENTS`；`list_deleted_tasks` 的 `page_size` 传 0 表示不分页全量返回（前端回收站即如此调用）。
+- **密码相关命令**（`commands/password_cmd.rs`）：`list_passwords`（`PasswordQuery`：keyword / category / 分页）、`create_password`、`update_password`（参数名 `passwordId`）、`delete_password`、`list_password_categories`。`PasswordQuery.category` 传空串表示「只看未分类」；前端用 `types/password.ts` 的 `UNCATEGORIZED` 哨兵值表示未分类，发给后端前换成空串。密码条目的列清单统一用 `db.rs` 的 `PASSWORD_COLUMNS` 常量，新增字段只改该常量并对齐 `map_password` 的索引。
 
 ## 代码风格
 
@@ -116,7 +121,7 @@ cargo build
 
 ## 测试
 
-- Rust 侧已有测试：`crates/todo-core/src/storage/db.rs` 末尾的 `#[cfg(test)]` 模块（`cargo test -p todo-core` 运行，`Database` 可独立于 Tauri 实例化），覆盖状态机耗时口径、列顺序契约、关键字过滤、null 清空语义等。改动存储层逻辑时应同步更新/补充这里的测试。
+- Rust 侧已有测试：`crates/todo-core/src/storage/db.rs` 末尾的 `#[cfg(test)]` 模块（`cargo test -p todo-core` 运行，`Database` 可独立于 Tauri 实例化），覆盖状态机耗时口径、列顺序契约、关键字过滤、null 清空语义，以及密码条目的 CRUD 往返、搜索范围、分类聚合与字段规范化等。改动存储层逻辑时应同步更新/补充这里的测试。
 - 前端尚未配置测试框架，不要擅自引入；无 CI 配置。
 - 验证改动的主要方式：`cargo test`（Rust）+ `pnpm --dir apps/desktop build`（前端类型检查与构建）+ `pnpm tauri dev` 手动验证。
 
@@ -126,4 +131,5 @@ cargo build
 - `tauri.conf.json` 中 `csp: null`（未启用 CSP）——这是已知现状，改动安全策略需谨慎评估对 Vditor 等依赖的影响。
 - 新窗口能力必须在 `src-tauri/capabilities/default.json` 中显式声明权限，否则前端调用会被拒绝（当前已声明 set-always-on-top、set-size、start-dragging、minimize/maximize/close 等窗口权限与 `shell:default`）。
 - 任务 `attachments` 字段存粘贴图片的 base64 数据，注意数据体积（列表查询应使用不含附件的列清单）。
+- **密码条目以明文保存在 SQLite 里**（`password_entries.password`），这是用户明确选择的设计。数据库文件、备份文件、以及任何以当前用户身份运行的进程都能读到明文密码。相关提示已写在设置页与 README；**不要**在日志、错误信息或提交历史里打印密码内容。
 - 不要运行具有破坏性的 git 命令（push、reset --hard 等），除非用户明确要求。

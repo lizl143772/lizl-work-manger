@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { Task, Project, TaskPage, TaskCountsSummary, CreateTaskInput, TaskQuery, CreateProjectInput, UpdateProjectInput, TaskStatus, TaskUpdateInput, DailyActivity, TaskStats, AppInfo } from '../types/task';
+import type { PasswordEntry, PasswordPage, PasswordCategory, CreatePasswordInput, UpdatePasswordInput, PasswordQuery } from '../types/password';
 
 export const api = {
   // Tasks
@@ -37,4 +38,12 @@ export const api = {
   archiveProject: (projectId: string) => invoke<Project>('archive_project', { projectId }),
   deleteProject: (projectId: string) => invoke<void>('delete_project', { projectId }),
   getTaskCounts: () => invoke<TaskCountsSummary>('get_task_counts'),
+
+  // Passwords —— 密码条目（本地明文存储，不进任务回收站）
+  listPasswords: (query: PasswordQuery) => invoke<PasswordPage>('list_passwords', { query }),
+  createPassword: (input: CreatePasswordInput) => invoke<PasswordEntry>('create_password', { input }),
+  updatePassword: (passwordId: string, input: UpdatePasswordInput) =>
+    invoke<PasswordEntry>('update_password', { passwordId, input }),
+  deletePassword: (passwordId: string) => invoke<void>('delete_password', { passwordId }),
+  listPasswordCategories: () => invoke<PasswordCategory[]>('list_password_categories'),
 };

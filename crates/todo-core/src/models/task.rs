@@ -54,7 +54,10 @@ pub struct Task {
 /// 导致前端清空字段（传 null）被当成「不修改」。这个反序列化器只在键存在时
 /// 被调用（键缺失走 `default` 得到外层 `None`），所以返回的总是 `Some(...)`，
 /// 内层再按 JSON 值是 null 还是具体值得到 `None`（清空）/ `Some(v)`（写入）。
-fn de_nullable<'de, D, T>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
+///
+/// 密码模块（`models/password.rs`）的可空字段沿用同一套语义，
+/// 因此这里是 `pub(crate)`，全 crate 只有这一份实现。
+pub(crate) fn de_nullable<'de, D, T>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,

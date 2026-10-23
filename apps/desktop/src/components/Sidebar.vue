@@ -4,7 +4,7 @@ import { useProjectStore } from '../stores/projectStore';
 import { useTaskStore } from '../stores/taskStore';
 import { useUiStore } from '../stores/uiStore';
 import { useSettingsStore, type SidebarTab } from '../stores/settingsStore';
-import { Inbox, Briefcase, User, CheckCircle, Plus, Trash2, Hash, Book, Star, Home, Code, Coffee, ShoppingCart, Check, Pencil, CalendarDays, LayoutGrid, BarChart3, Settings } from 'lucide-vue-next';
+import { Inbox, Briefcase, User, CheckCircle, Plus, Trash2, Hash, Book, Star, Home, Code, Coffee, ShoppingCart, Check, Pencil, CalendarDays, LayoutGrid, BarChart3, Settings, KeyRound } from 'lucide-vue-next';
 import type { Project } from '../types/task';
 
 const projectStore = useProjectStore();
@@ -25,6 +25,7 @@ const setTab = (tab: SidebarTab) => settingsStore.patch({ sidebarTab: tab });
 /** 菜单页的功能项 */
 const menuItems = [
   { id: 'calendar', name: '日历', icon: CalendarDays, available: true },
+  { id: 'passwords', name: '密码', icon: KeyRound, available: true },
   { id: 'trash', name: '回收站', icon: Trash2, available: true },
   { id: 'stats', name: '统计', icon: BarChart3, available: true },
   { id: 'settings', name: '设置', icon: Settings, available: true },

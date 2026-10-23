@@ -4,7 +4,7 @@ import { api } from '../lib/api';
 import type { Project, TaskCountsSummary } from '../types/task';
 
 /** 非任务列表视图：这些视图有自己的主区组件，不加载任务列表 */
-const NON_TASK_VIEWS = ['calendar', 'trash', 'stats', 'settings'];
+const NON_TASK_VIEWS = ['calendar', 'trash', 'stats', 'settings', 'passwords'];
 
 /** 系统视图的展示名 */
 const SYSTEM_VIEW_NAMES: Record<string, string> = {
@@ -14,6 +14,7 @@ const SYSTEM_VIEW_NAMES: Record<string, string> = {
   trash: '回收站',
   stats: '统计',
   settings: '设置',
+  passwords: '密码',
 };
 
 export const useProjectStore = defineStore('project', () => {
@@ -29,6 +30,7 @@ export const useProjectStore = defineStore('project', () => {
   const isTrashView = computed(() => currentViewId.value === 'trash');
   const isStatsView = computed(() => currentViewId.value === 'stats');
   const isSettingsView = computed(() => currentViewId.value === 'settings');
+  const isPasswordsView = computed(() => currentViewId.value === 'passwords');
 
   /** 主区是否渲染任务列表（待办列表 / 已完成 / 某个项目） */
   const isTaskListView = computed(() => !NON_TASK_VIEWS.includes(currentViewId.value));
@@ -87,6 +89,7 @@ export const useProjectStore = defineStore('project', () => {
     isTrashView,
     isStatsView,
     isSettingsView,
+    isPasswordsView,
     isTaskListView,
     currentViewName,
     currentViewActualId,

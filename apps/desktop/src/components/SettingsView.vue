@@ -237,6 +237,9 @@ async function resetSettings() {
             </button>
           </div>
           <p class="text-[11px] text-slate-400 mt-1.5">所有数据都存本地这个 SQLite 文件里，复制它即可做备份</p>
+          <p class="text-[11px] text-amber-600 mt-1.5">
+            注意：密码库中的密码以明文保存在这个数据库里，请注意设备与备份文件的安全
+          </p>
         </div>
 
         <div class="flex items-center justify-between py-3 border-t border-slate-50">

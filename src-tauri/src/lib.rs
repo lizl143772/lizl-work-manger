@@ -60,6 +60,11 @@ pub fn run() {
             commands::project_cmd::archive_project,
             commands::project_cmd::delete_project,
             commands::project_cmd::get_task_counts,
+            commands::password_cmd::list_passwords,
+            commands::password_cmd::create_password,
+            commands::password_cmd::update_password,
+            commands::password_cmd::delete_password,
+            commands::password_cmd::list_password_categories,
             commands::app_cmd::get_app_info,
         ])
         .run(tauri::generate_context!())

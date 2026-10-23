@@ -8,4 +8,8 @@ pub use models::task::{
     BreakdownBucket, TaskStats,
 };
 pub use models::project::{Project, CreateProjectInput, UpdateProjectInput, TaskCountsSummary};
+pub use models::password::{
+    PasswordEntry, CreatePasswordInput, UpdatePasswordInput, PasswordQuery,
+    PasswordPage, PasswordCategory,
+};
 pub use storage::db::Database;
