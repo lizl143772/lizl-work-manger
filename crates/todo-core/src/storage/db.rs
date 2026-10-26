@@ -22,10 +22,16 @@ const CALENDAR_ITEMS_PER_DAY: usize = 10;
 
 /// 任务行的标准列清单。`map_task` 依赖这个顺序，新增字段时**只改这里**，
 /// 并把 `map_task` 的索引对应上，避免散落各处的 SELECT 漏列。
-const TASK_COLUMNS: &str = "id, project_id, title, description, status, priority, due_date, completed_at, started_at, deleted_at, attachments, time_spent, sort_order, created_at, updated_at";
+const TASK_COLUMNS: &str = "id, project_id, parent_id, title, description, status, priority, due_date, completed_at, started_at, deleted_at, attachments, time_spent, sort_order, created_at, updated_at";
 
 /// 回收站用：附件是粘贴图片的 base64，可能几百 KB，列表不展示图片就不取它
-const TASK_COLUMNS_WITHOUT_ATTACHMENTS: &str = "id, project_id, title, description, status, priority, due_date, completed_at, started_at, deleted_at, NULL AS attachments, time_spent, sort_order, created_at, updated_at";
+const TASK_COLUMNS_WITHOUT_ATTACHMENTS: &str = "id, project_id, parent_id, title, description, status, priority, due_date, completed_at, started_at, deleted_at, NULL AS attachments, time_spent, sort_order, created_at, updated_at";
+
+/// 顶层任务（不含子任务）的过滤条件。
+///
+/// 子任务是主任务的展开明细，不参与列表、计数、日历与统计等**全局聚合**，
+/// 否则侧栏计数与日历会被子任务撑大，失去「一件事」的语义。
+const TOP_LEVEL_FILTER: &str = "parent_id IS NULL";
 
 /// 密码行的标准列清单。`map_password` 依赖这个顺序，新增字段时**只改这里**，
 /// 并把 `map_password` 的索引对应上。
@@ -293,23 +299,24 @@ impl Database {
     }
 
     fn map_task(row: &Row) -> rusqlite::Result<Task> {
-        let status_str: String = row.get(4)?;
+        let status_str: String = row.get(5)?;
         Ok(Task {
             id: row.get(0)?,
             project_id: row.get(1)?,
-            title: row.get(2)?,
-            description: row.get(3)?,
+            parent_id: row.get(2)?,
+            title: row.get(3)?,
+            description: row.get(4)?,
             status: TaskStatus::from_str(&status_str).unwrap_or(TaskStatus::Todo),
-            priority: row.get(5)?,
-            due_date: row.get(6)?,
-            completed_at: row.get(7)?,
-            started_at: row.get(8)?,
-            deleted_at: row.get(9)?,
-            attachments: row.get(10)?,
-            time_spent: row.get(11)?,
-            sort_order: row.get(12)?,
-            created_at: row.get(13)?,
-            updated_at: row.get(14)?,
+            priority: row.get(6)?,
+            due_date: row.get(7)?,
+            completed_at: row.get(8)?,
+            started_at: row.get(9)?,
+            deleted_at: row.get(10)?,
+            attachments: row.get(11)?,
+            time_spent: row.get(12)?,
+            sort_order: row.get(13)?,
+            created_at: row.get(14)?,
+            updated_at: row.get(15)?,
         })
     }
 
@@ -343,10 +350,30 @@ impl Database {
         if title.is_empty() || title.len() > 500 {
             return Err(TodoError::ValidationError("Title must be 1-500 characters".into()));
         }
-        
-        let project_id = input.project_id.unwrap_or_else(|| self.get_default_project_id().unwrap());
+
+        // 传了 parent_id 就是子任务：项目继承父任务，且只允许一层嵌套
+        // （子任务不能再有子任务，否则卡片里套卡片会很难用）。
+        let parent = match input.parent_id.as_deref() {
+            Some(pid) => {
+                let parent = self.get_task(pid)?;
+                if parent.parent_id.is_some() {
+                    return Err(TodoError::ValidationError(
+                        "Subtasks cannot have their own subtasks".into(),
+                    ));
+                }
+                Some(parent)
+            }
+            None => None,
+        };
+
+        let project_id = match &parent {
+            Some(p) => p.project_id.clone(),
+            None => input
+                .project_id
+                .unwrap_or_else(|| self.get_default_project_id().unwrap()),
+        };
         let _proj = self.get_project(&project_id)?;
-        
+
         let priority = input.priority.unwrap_or(0);
         if priority > 3 {
             return Err(TodoError::ValidationError("Priority must be 0-3".into()));
@@ -354,11 +381,11 @@ impl Database {
 
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
-        
+
         self.conn.execute(
-            "INSERT INTO tasks (id, project_id, title, description, status, priority, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'todo', ?5, ?6, ?7)",
-            params![id, project_id, title, input.description, priority, now, now],
+            "INSERT INTO tasks (id, project_id, parent_id, title, description, status, priority, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'todo', ?6, ?7, ?8)",
+            params![id, project_id, input.parent_id, title, input.description, priority, now, now],
         )?;
 
         self.get_task(&id)
@@ -442,24 +469,57 @@ impl Database {
         }
         let now = Utc::now().to_rfc3339();
         self.conn.execute("UPDATE tasks SET project_id = ?1, updated_at = ?2 WHERE id = ?3", params![project_id, now, id])?;
+        // 子任务跟着主任务走，否则会留在旧项目里变成孤儿
+        self.conn.execute(
+            "UPDATE tasks SET project_id = ?1, updated_at = ?2 WHERE parent_id = ?3",
+            params![project_id, now, id],
+        )?;
         self.get_task(id)
     }
 
+    /// 删除任务。
+    ///
+    /// - **子任务**：直接硬删除。回收站只展示顶层任务，软删除的子任务既看不见
+    ///   也恢复不了，等于丢数据，所以子任务删除即永久删除。
+    /// - **顶层任务**：软删除进回收站，并连带把它的子任务一起软删除；
+    ///   恢复时再连带恢复。
     pub fn delete_task(&self, id: &str) -> Result<Task> {
+        let task = self.get_task(id)?;
         let now = Utc::now().to_rfc3339();
+
+        if task.parent_id.is_some() {
+            self.conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+            return Ok(task);
+        }
+
         self.conn.execute("UPDATE tasks SET deleted_at = ?1, updated_at = ?2 WHERE id = ?3", params![now, now, id])?;
+        self.conn.execute(
+            "UPDATE tasks SET deleted_at = ?1, updated_at = ?2 WHERE parent_id = ?3 AND deleted_at IS NULL",
+            params![now, now, id],
+        )?;
         self.get_task(id)
     }
 
     pub fn restore_task(&self, id: &str) -> Result<Task> {
         let now = Utc::now().to_rfc3339();
         self.conn.execute("UPDATE tasks SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2", params![now, id])?;
+        // 主任务恢复时，它的子任务也一起回来
+        self.conn.execute(
+            "UPDATE tasks SET deleted_at = NULL, updated_at = ?1 WHERE parent_id = ?2 AND deleted_at IS NOT NULL",
+            params![now, id],
+        )?;
         self.get_task(id)
     }
     
     pub fn list_tasks(&self, query: TaskQuery) -> Result<TaskPage> {
-        let mut sql = format!("SELECT {} FROM tasks WHERE deleted_at IS NULL", TASK_COLUMNS);
-        let mut count_sql = "SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL".to_string();
+        let mut sql = format!(
+            "SELECT {} FROM tasks WHERE deleted_at IS NULL AND {}",
+            TASK_COLUMNS, TOP_LEVEL_FILTER
+        );
+        let mut count_sql = format!(
+            "SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL AND {}",
+            TOP_LEVEL_FILTER
+        );
         
         if let Some(pid) = query.project_id {
             let p = format!("'{}'", pid);
@@ -555,11 +615,41 @@ impl Database {
         Ok(TaskPage { items, total, page, page_size })
     }
 
+    /// 列出子任务。
+    ///
+    /// `parent_id` 传 None 时返回**所有**未删除的子任务 —— 前端一次性取回后
+    /// 在本地按主任务分组，避免每张卡片各查一次库；传了 id 则只返回该主任务
+    /// 的子任务。
+    ///
+    /// 排序按录入时间正序（同一时刻再按标题兜底），保证展示顺序稳定。
+    pub fn list_subtasks(&self, parent_id: Option<&str>) -> Result<Vec<Task>> {
+        let mut sql = format!(
+            "SELECT {} FROM tasks WHERE parent_id IS NOT NULL AND deleted_at IS NULL",
+            TASK_COLUMNS
+        );
+
+        let mut binds: Vec<String> = Vec::new();
+        if let Some(pid) = parent_id {
+            sql.push_str(" AND parent_id = ?");
+            binds.push(pid.to_string());
+        }
+        sql.push_str(" ORDER BY created_at ASC, title ASC");
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let iter = stmt.query_map(rusqlite::params_from_iter(binds.iter()), Self::map_task)?;
+
+        let mut items = Vec::new();
+        for task in iter {
+            items.push(task?);
+        }
+        Ok(items)
+    }
+
     pub fn get_task_counts(&self) -> Result<TaskCountsSummary> {
         let inbox_id = self.get_default_project_id()?;
         
         let mut stmt = self.conn.prepare(
-            "SELECT project_id, COUNT(*) FROM tasks WHERE deleted_at IS NULL AND status != 'completed' GROUP BY project_id"
+            "SELECT project_id, COUNT(*) FROM tasks WHERE deleted_at IS NULL AND status != 'completed' AND parent_id IS NULL GROUP BY project_id"
         )?;
         
         let iter = stmt.query_map([], |row| {
@@ -580,7 +670,7 @@ impl Database {
         }
 
         let completed: u64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL AND status = 'completed'",
+            "SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL AND status = 'completed' AND parent_id IS NULL",
             [],
             |row| row.get(0),
         )?;
@@ -612,6 +702,7 @@ impl Database {
                         COALESCE(time_spent, 0) AS minutes
                  FROM tasks
                  WHERE deleted_at IS NULL
+                   AND parent_id IS NULL
                    AND completed_at IS NOT NULL
                    AND date(completed_at, 'localtime') BETWEEN ?1 AND ?2
                  UNION ALL
@@ -623,6 +714,7 @@ impl Database {
                         0 AS minutes
                  FROM tasks
                  WHERE deleted_at IS NULL
+                   AND parent_id IS NULL
                    AND date(created_at, 'localtime') BETWEEN ?1 AND ?2
              )
              ORDER BY d ASC, ts ASC",
@@ -684,8 +776,14 @@ impl Database {
         page: u32,
         page_size: u32,
     ) -> Result<TaskPage> {
-        let mut sql = format!("SELECT {} FROM tasks WHERE deleted_at IS NOT NULL", TASK_COLUMNS_WITHOUT_ATTACHMENTS);
-        let mut count_sql = "SELECT COUNT(*) FROM tasks WHERE deleted_at IS NOT NULL".to_string();
+        let mut sql = format!(
+            "SELECT {} FROM tasks WHERE deleted_at IS NOT NULL AND {}",
+            TASK_COLUMNS_WITHOUT_ATTACHMENTS, TOP_LEVEL_FILTER
+        );
+        let mut count_sql = format!(
+            "SELECT COUNT(*) FROM tasks WHERE deleted_at IS NOT NULL AND {}",
+            TOP_LEVEL_FILTER
+        );
 
         push_keyword_filter(&mut sql, &mut count_sql, keyword);
 
@@ -764,7 +862,7 @@ impl Database {
         let mut completed = 0u64;
 
         let mut stmt = self.conn.prepare(
-            "SELECT status, COUNT(*) FROM tasks WHERE deleted_at IS NULL GROUP BY status",
+            "SELECT status, COUNT(*) FROM tasks WHERE deleted_at IS NULL AND parent_id IS NULL GROUP BY status",
         )?;
         let iter = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
@@ -785,6 +883,7 @@ impl Database {
              FROM projects p
              LEFT JOIN tasks t
                ON t.project_id = p.id AND t.deleted_at IS NULL AND t.status != 'completed'
+                  AND t.parent_id IS NULL
              WHERE p.is_archived = 0
              GROUP BY p.id, p.name, p.color
              HAVING cnt > 0
@@ -806,7 +905,7 @@ impl Database {
         // 未完成任务按优先级分布
         let mut stmt = self.conn.prepare(
             "SELECT priority, COUNT(*) FROM tasks
-             WHERE deleted_at IS NULL AND status != 'completed'
+             WHERE deleted_at IS NULL AND status != 'completed' AND parent_id IS NULL
              GROUP BY priority ORDER BY priority DESC",
         )?;
         let iter = stmt.query_map([], |row| {
@@ -1147,6 +1246,7 @@ mod tests {
                 project_id: None,
                 description: None,
                 priority: None,
+parent_id: None,
             })
             .expect("create task");
 
@@ -1196,6 +1296,7 @@ mod tests {
                 project_id: None,
                 description: None,
                 priority: None,
+parent_id: None,
             })
             .expect("create task");
 
@@ -1244,6 +1345,7 @@ mod tests {
                 project_id: None,
                 description: None,
                 priority: None,
+parent_id: None,
             })
             .expect("create task");
 
@@ -1280,6 +1382,7 @@ mod tests {
                 project_id: None,
                 description: None,
                 priority: None,
+parent_id: None,
             })
             .expect("create task");
 
@@ -1325,6 +1428,7 @@ mod tests {
                 project_id: None,
                 description: None,
                 priority: None,
+parent_id: None,
             })
             .expect("create task");
 
@@ -1366,6 +1470,7 @@ mod tests {
                 project_id: None,
                 description: None,
                 priority: None,
+parent_id: None,
             })
             .expect("create task");
 
@@ -1439,6 +1544,7 @@ mod tests {
                     project_id: None,
                     description: None,
                     priority: None,
+parent_id: None,
                 })
                 .expect("create task");
             // 先走状态机置为已完成，再回头把时间改成期望值
@@ -1464,6 +1570,7 @@ mod tests {
             project_id: None,
             description: None,
             priority: None,
+parent_id: None,
         })
         .expect("create todo");
 
@@ -1858,8 +1965,8 @@ mod tests {
 
         assert_eq!(
             db.schema_version().expect("schema version"),
-            8,
-            "schema 版本应升到 8"
+            9,
+            "schema 版本应升到 9"
         );
 
         let columns: i64 = db
@@ -1879,6 +1986,242 @@ mod tests {
             })
             .expect("count rows");
         assert_eq!(count, 0, "新表初始为空");
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    // ---------- 子任务 ----------
+
+    /// 建一条顶层任务的便捷函数
+    fn add_task(db: &Database, title: &str) -> Task {
+        db.create_task(CreateTaskInput {
+            title: title.into(),
+            project_id: None,
+            description: None,
+            priority: None,
+            parent_id: None,
+        })
+        .expect("create task")
+    }
+
+    /// 建一条子任务的便捷函数
+    fn add_subtask(db: &Database, parent: &Task, title: &str) -> Task {
+        db.create_task(CreateTaskInput {
+            title: title.into(),
+            project_id: None,
+            description: None,
+            priority: None,
+            parent_id: Some(parent.id.clone()),
+        })
+        .expect("create subtask")
+    }
+
+    /// 子任务继承父任务的项目，并记录自己的开始 / 完成时间
+    #[test]
+    fn subtask_inherits_project_and_records_its_own_timeline() {
+        let (db, path) = temp_db("subtask_timeline");
+
+        let parent = add_task(&db, "主任务");
+        let sub = add_subtask(&db, &parent, "子任务");
+
+        assert_eq!(sub.parent_id.as_deref(), Some(parent.id.as_str()));
+        assert_eq!(
+            sub.project_id, parent.project_id,
+            "子任务应继承父任务的项目"
+        );
+
+        // 子任务走的是和主任务同一套状态机：进行中打点，完成时记录完成时间与耗时
+        let started = db
+            .update_task_status(&sub.id, TaskStatus::InProgress)
+            .expect("start subtask");
+        assert!(started.started_at.is_some(), "子任务进入进行中应记录开始时间");
+
+        let done = db
+            .update_task_status(&sub.id, TaskStatus::Completed)
+            .expect("complete subtask");
+        assert!(done.completed_at.is_some(), "子任务完成应记录完成时间");
+        assert!(done.time_spent.is_some(), "子任务完成应算出耗时");
+
+        // 父任务的状态与子任务**不联动**：子任务完成了，父任务仍是待办
+        let parent_now = db.get_task(&parent.id).expect("get parent");
+        assert_eq!(
+            parent_now.status,
+            TaskStatus::Todo,
+            "子任务全部完成也不该自动改父任务状态"
+        );
+        assert!(parent_now.completed_at.is_none(), "父任务不应被自动标记完成");
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    /// 子任务不出现在任务列表、计数、日历与统计里
+    #[test]
+    fn subtasks_are_excluded_from_global_aggregates() {
+        let (db, path) = temp_db("subtask_aggregates");
+
+        let parent = add_task(&db, "主任务");
+        add_subtask(&db, &parent, "子任务一");
+        add_subtask(&db, &parent, "子任务二");
+
+        // 任务列表只返回顶层任务
+        let page = db
+            .list_tasks(TaskQuery::default())
+            .expect("list tasks");
+        assert_eq!(page.total, 1, "列表不应包含子任务");
+        assert_eq!(page.items[0].id, parent.id);
+
+        // 侧栏计数只算顶层任务
+        let counts = db.get_task_counts().expect("counts");
+        assert_eq!(counts.inbox, 1, "计数不应把子任务算进去");
+
+        // 统计页存量只算顶层任务
+        let stats = db.get_task_stats().expect("stats");
+        assert_eq!(stats.todo, 1, "统计不应把子任务算进去");
+
+        // 日历只统计顶层任务
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let activity = db
+            .get_daily_activity(&today, &today)
+            .expect("daily activity");
+        let created: u64 = activity.iter().map(|a| a.created_count).sum();
+        assert_eq!(created, 1, "日历不应把子任务算进去");
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    /// 删除主任务会连带软删除子任务，恢复时一起回来
+    #[test]
+    fn deleting_parent_cascades_to_subtasks_and_restore_brings_them_back() {
+        let (db, path) = temp_db("subtask_cascade");
+
+        let parent = add_task(&db, "主任务");
+        let sub = add_subtask(&db, &parent, "子任务");
+
+        db.delete_task(&parent.id).expect("delete parent");
+
+        // 回收站只展示顶层任务
+        let trash = db
+            .list_deleted_tasks(None, 1, 0)
+            .expect("list deleted");
+        assert_eq!(trash.total, 1, "回收站只应有主任务");
+        assert_eq!(trash.items[0].id, parent.id);
+
+        // 子任务被连带软删除，对外不可见
+        let visible = db
+            .list_subtasks(None)
+            .expect("list subtasks");
+        assert!(visible.is_empty(), "主任务删除后子任务不应再出现");
+        let sub_after = db.get_task(&sub.id).expect("get subtask");
+        assert!(sub_after.deleted_at.is_some(), "子任务应被连带软删除");
+
+        // 恢复主任务时子任务一起回来
+        db.restore_task(&parent.id).expect("restore parent");
+        let visible = db.list_subtasks(None).expect("list subtasks");
+        assert_eq!(visible.len(), 1, "恢复后子任务应重新出现");
+        assert_eq!(visible[0].id, sub.id);
+        let sub_after = db.get_task(&sub.id).expect("get subtask");
+        assert!(sub_after.deleted_at.is_none(), "子任务应被连带恢复");
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    /// 删除子任务是**永久删除**（回收站只管顶层任务，软删除的子任务没人能恢复）
+    #[test]
+    fn deleting_subtask_is_permanent() {
+        let (db, path) = temp_db("subtask_delete");
+
+        let parent = add_task(&db, "主任务");
+        let sub = add_subtask(&db, &parent, "子任务");
+
+        db.delete_task(&sub.id).expect("delete subtask");
+
+        match db.get_task(&sub.id) {
+            Err(TodoError::NotFound(_)) => {}
+            other => panic!("子任务应被彻底删除，实际 {:?}", other),
+        }
+
+        // 父任务不受影响
+        let parent_now = db.get_task(&parent.id).expect("get parent");
+        assert!(parent_now.deleted_at.is_none(), "删除子任务不该动主任务");
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    /// 彻底删除主任务时，子任务由外键级联删除，不会变成孤儿
+    #[test]
+    fn purging_parent_removes_its_subtasks() {
+        let (db, path) = temp_db("subtask_purge");
+
+        let parent = add_task(&db, "主任务");
+        let sub = add_subtask(&db, &parent, "子任务");
+
+        db.delete_task(&parent.id).expect("delete parent");
+        db.purge_task(&parent.id).expect("purge parent");
+
+        match db.get_task(&sub.id) {
+            Err(TodoError::NotFound(_)) => {}
+            other => panic!("主任务彻底删除后子任务应一并消失，实际 {:?}", other),
+        }
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    /// 子任务不能有子任务（只允许一层嵌套）
+    #[test]
+    fn subtasks_cannot_nest_further() {
+        let (db, path) = temp_db("subtask_nesting");
+
+        let parent = add_task(&db, "主任务");
+        let sub = add_subtask(&db, &parent, "子任务");
+
+        let err = db
+            .create_task(CreateTaskInput {
+                title: "孙任务".into(),
+                project_id: None,
+                description: None,
+                priority: None,
+                parent_id: Some(sub.id.clone()),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, TodoError::ValidationError(_)),
+            "子任务不应再有子任务，实际 {:?}",
+            err
+        );
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    /// 主任务换项目时，子任务跟着一起走
+    #[test]
+    fn moving_parent_moves_its_subtasks() {
+        let (db, path) = temp_db("subtask_move");
+
+        let parent = add_task(&db, "主任务");
+        let sub = add_subtask(&db, &parent, "子任务");
+
+        let other = db
+            .create_project(CreateProjectInput {
+                name: "另一个项目".into(),
+                color: None,
+                icon: None,
+            })
+            .expect("create project");
+
+        db.move_task(&parent.id, &other.id).expect("move parent");
+
+        let sub_after = db.get_task(&sub.id).expect("get subtask");
+        assert_eq!(
+            sub_after.project_id, other.id,
+            "子任务应跟着主任务换项目"
+        );
 
         drop(db);
         cleanup(&path);

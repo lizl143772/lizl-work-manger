@@ -198,5 +198,27 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    if version < 9 {
+        // 子任务：复用 tasks 表，用 parent_id 自关联。
+        //
+        // 放在同一张表而不是另开一张，是为了让子任务直接继承现有的状态机
+        // （todo → in_progress → completed）与耗时口径（started_at /
+        // completed_at / time_spent），不必把同一套逻辑实现两遍。
+        //
+        // ON DELETE CASCADE 保证主任务被彻底删除时子任务不会变成孤儿；
+        // 软删除不走外键，由 db.rs 显式级联。
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "
+            ALTER TABLE tasks ADD COLUMN parent_id TEXT REFERENCES tasks(id) ON DELETE CASCADE;
+
+            CREATE INDEX IF NOT EXISTS idx_tasks_parent_id ON tasks(parent_id);
+
+            INSERT INTO schema_migrations (version) VALUES (9);
+            "
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

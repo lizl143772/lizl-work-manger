@@ -5,6 +5,9 @@ import type { PasswordEntry, PasswordPage, PasswordCategory, CreatePasswordInput
 export const api = {
   // Tasks
   listTasks: (query: TaskQuery) => invoke<TaskPage>('list_tasks', { query }),
+  /** 子任务；parentId 传空表示取全部子任务（前端在本地按主任务分组） */
+  listSubtasks: (parentId?: string | null) =>
+    invoke<Task[]>('list_subtasks', { parentId: parentId ?? null }),
   createTask: (input: CreateTaskInput) => invoke<Task>('create_task', { input }),
   updateTaskStatus: (taskId: string, status: TaskStatus) => invoke<Task>('update_task_status', { taskId, status }),
   updateTaskPriority: (taskId: string, priority: number) => invoke<Task>('update_task_priority', { taskId, priority }),

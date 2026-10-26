@@ -9,6 +9,7 @@
 主要功能（详见 `README.md` 与截图 `docs/screenshot.png`）：
 
 - 任务管理：待办聚合列表、状态页签（全部/未开始/进行中）、优先级循环切换（无/低/中/高）、右键菜单、Vditor 所见即所得 Markdown 笔记、Ctrl+V 粘贴图片附件、时间规划与自动耗时计算、删除后 5 秒内可撤销
+- **子任务**：任务卡片展开后可直接快捷添加子任务（回车确认、可连续录入），子任务独立记录开始/完成时间与耗时；**子任务全部完成不会自动改主任务状态**，需手动修改，只作提示
 - 多视图：任务列表、**日历视图**（按天聚合创建/完成活跃度）、**回收站**（软删除任务管理，支持按保留期自动清理）、**统计视图**、**设置视图**、**密码管理**、已完成列表
 - 密码管理：独立的「密码」视图，把账号密码当备忘录记录（名称 / 账号 / 密码 / 分类 / 备注 / 地址），支持关键字搜索、分类筛选、密码显示隐藏与一键复制；**密码在本机以明文保存在 SQLite 里**
 - 项目管理：8 种图标 × 7 种颜色，右键编辑/删除（任务自动移回收件箱），侧栏实时未完成任务数
@@ -35,9 +36,10 @@
 │       ├── App.vue, main.ts, style.css
 │       ├── components/      # Sidebar, TaskList, TaskItem, QuickInput, MiniMode, TitleBar,
 │       │                    # GlobalOverlays, CalendarView, TrashView, StatsView, SettingsView,
-│       │                    # PasswordView, PasswordEditDialog, DateRangePicker（HelloWorld.vue 为脚手架遗留）
+│       │                    # PasswordView, PasswordEditDialog, SubtaskSection, TaskTimeModal,
+│       │                    # DateRangePicker（HelloWorld.vue 为脚手架遗留）
 │       ├── stores/          # Pinia：taskStore.ts, projectStore.ts, uiStore.ts, settingsStore.ts,
-│       │                    # passwordStore.ts
+│       │                    # passwordStore.ts, subtaskStore.ts
 │       ├── lib/             # api.ts（Tauri invoke 封装）、window.ts（置顶/小窗模式）、duration.ts（耗时格式化）
 │       └── types/           # task.ts（与 Rust models/task.rs 对应）、password.ts（与 Rust models/password.rs 对应）
 │                            # + 日期范围/排序等前端常量
@@ -91,7 +93,11 @@ cargo build
 - **数据库路径**：
   - 开发（`debug_assertions`）：`../data/tasks.dev.db`（相对 src-tauri 工作目录，即仓库根 `data/tasks.dev.db`）
   - 发布：`app_data_dir()/data/tasks.db`
-- **数据库迁移**：`storage/schema.rs` 用 `schema_migrations` 表做线性版本迁移（当前到 **version 8**：v2 attachments、v3 time_spent、v4 完成时间索引、v5 回收站索引、v6 started_at、v7 历史数据回填、v8 password_entries 表）。新增 schema 变更时追加一个 `if version < N { ... }` 块，不要修改已有块。
+- **数据库迁移**：`storage/schema.rs` 用 `schema_migrations` 表做线性版本迁移（当前到 **version 9**：v2 attachments、v3 time_spent、v4 完成时间索引、v5 回收站索引、v6 started_at、v7 历史数据回填、v8 password_entries 表、v9 tasks.parent_id 子任务）。新增 schema 变更时追加一个 `if version < N { ... }` 块，不要修改已有块。
+- **子任务（`tasks.parent_id`）**：子任务**复用 `tasks` 表**，靠自关联的 `parent_id` 区分（`ON DELETE CASCADE`），因此状态机、开始/完成时间与耗时口径全部与主任务同一套逻辑，不存在第二份实现。只允许一层嵌套（子任务不能再有子任务）。项目继承父任务；换项目时子任务跟着走。
+  - **状态不联动**：子任务全部完成**不会**自动把主任务标记完成，只在卡片上给提示，由用户手动改主任务状态。
+  - **不参与全局聚合**：任务列表、侧栏计数、日历、统计都只统计顶层任务（`parent_id IS NULL`），子任务是主任务的展开明细。
+  - **回收站只管顶层任务**：删除主任务是软删除并连带软删除子任务，恢复时连带恢复；删除子任务则是**永久删除**（软删除的子任务在回收站里看不到也恢复不了，等于丢数据）。
 - **软删除与回收站**：任务删除是软删除（`deleted_at` 时间戳）。回收站支持恢复（`restore_task`）、单条/全部彻底清除（`purge_task` / `purge_deleted_tasks`）、按保留天数清理过期任务（`purge_expired_deleted_tasks`，应用启动时按设置自动执行，0 = 永久保留）。
 - **密码条目（`password_entries` 表）**：与任务完全独立的表，**不进任务回收站**，删除即硬删除（不可恢复）。分类是自由文本，筛选器的数据来自 `list_password_categories` 的 `GROUP BY` 聚合。密码字段**明文保存**（用户明确选择），因此搜索刻意**不覆盖 password**，只匹配 name / username / category / note / url。密码的显示/隐藏状态只存在前端组件内存里，不落盘。
 - **耗时口径**：`started_at` 在任务首次进入「进行中」时自动打点；完成时由「起点（优先 started_at，其次 due_date）→ completed_at」推导 `time_spent`（分钟）。前端展示耗时优先用时间戳现算（秒级），算不出来才退回分钟数（见 `lib/duration.ts`）。
@@ -107,6 +113,7 @@ cargo build
 - 错误传递：Rust 侧 `TodoError` 在 `src-tauri/src/commands/mod.rs` 转为 `CommandError { code, message }`（code 为 `VALIDATION_ERROR` / `NOT_FOUND` / `CONFLICT` / `STORAGE_ERROR`），以结构化对象 reject 到前端 Promise。
 - `priority` 是 0–3 的整数（0=无, 1=低, 2=中, 3=高），数据库有 CHECK 约束；`title` 有 1–500 字符的 CHECK 约束。
 - `list_tasks` 接收 `TaskQuery`（项目、状态、创建/完成时间区间、关键字、排序白名单字段、分页），返回 `TaskPage`；统计/日历类接口：`get_task_stats`（当前存量聚合）、`get_daily_activity`（按本地时区自然日聚合，每天最多附带 10 条任务摘要）。时间相关指标由前端基于 `get_daily_activity` 计算，后端不重复实现区间统计。
+- **子任务相关命令**：`list_subtasks(parent_id: Option<String>)`（`parent_id` 传空表示返回全部子任务，前端一次性取回后本地按主任务分组，避免每张卡片各查一次库）；`create_task` 的 `CreateTaskInput.parent_id` 传了即创建子任务（自动继承父任务项目）。其余状态/时间/优先级接口对子任务直接可用，无需另开命令。
 - `update_task_details` 的可空字段（description/attachments/due_date/completed_at/started_at/time_spent）是三层语义：键不传 = 不修改，显式传 `null` = 清空，传值 = 写入。Rust 侧用 `Option<Option<T>>` + 自定义反序列化器区分（见 `models/task.rs` 的 `de_nullable`），新增可空字段时沿用同一写法。密码模块的 `UpdatePasswordInput`（username/category/note/url）沿用同一套语义，复用同一个 `de_nullable`（全 crate 只有 `models/task.rs` 一份实现）。
 - 回收站列表查询不取 `attachments` 列（base64 图片可能几百 KB），见 `db.rs` 的 `TASK_COLUMNS_WITHOUT_ATTACHMENTS`；`list_deleted_tasks` 的 `page_size` 传 0 表示不分页全量返回（前端回收站即如此调用）。
 - **密码相关命令**（`commands/password_cmd.rs`）：`list_passwords`（`PasswordQuery`：keyword / category / 分页）、`create_password`、`update_password`（参数名 `passwordId`）、`delete_password`、`list_password_categories`。`PasswordQuery.category` 传空串表示「只看未分类」；前端用 `types/password.ts` 的 `UNCATEGORIZED` 哨兵值表示未分类，发给后端前换成空串。密码条目的列清单统一用 `db.rs` 的 `PASSWORD_COLUMNS` 常量，新增字段只改该常量并对齐 `map_password` 的索引。
@@ -121,7 +128,7 @@ cargo build
 
 ## 测试
 
-- Rust 侧已有测试：`crates/todo-core/src/storage/db.rs` 末尾的 `#[cfg(test)]` 模块（`cargo test -p todo-core` 运行，`Database` 可独立于 Tauri 实例化），覆盖状态机耗时口径、列顺序契约、关键字过滤、null 清空语义，以及密码条目的 CRUD 往返、搜索范围、分类聚合与字段规范化等。改动存储层逻辑时应同步更新/补充这里的测试。
+- Rust 侧已有测试：`crates/todo-core/src/storage/db.rs` 末尾的 `#[cfg(test)]` 模块（`cargo test -p todo-core` 运行，`Database` 可独立于 Tauri 实例化），覆盖状态机耗时口径、列顺序契约、关键字过滤、null 清空语义，子任务的项目继承/独立计时、状态不联动、聚合排除、级联删除与恢复、禁止二级嵌套，以及密码条目的 CRUD 往返、搜索范围、分类聚合与字段规范化等。改动存储层逻辑时应同步更新/补充这里的测试。
 - 前端尚未配置测试框架，不要擅自引入；无 CI 配置。
 - 验证改动的主要方式：`cargo test`（Rust）+ `pnpm --dir apps/desktop build`（前端类型检查与构建）+ `pnpm tauri dev` 手动验证。
 

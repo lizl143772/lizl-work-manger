@@ -41,6 +41,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::task_cmd::list_tasks,
+            commands::task_cmd::list_subtasks,
             commands::task_cmd::create_task,
             commands::task_cmd::update_task_status,
             commands::task_cmd::update_task_priority,

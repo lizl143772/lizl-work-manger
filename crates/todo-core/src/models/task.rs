@@ -34,6 +34,8 @@ impl std::str::FromStr for TaskStatus {
 pub struct Task {
     pub id: String,
     pub project_id: String,
+    /// 所属主任务 id；为 None 表示这是一条顶层任务，非 None 表示它是子任务
+    pub parent_id: Option<String>,
     pub title: String,
     pub description: Option<String>,
     pub status: TaskStatus,
@@ -89,6 +91,8 @@ pub struct CreateTaskInput {
     pub project_id: Option<String>,
     pub description: Option<String>,
     pub priority: Option<u8>,
+    /// 父任务 id：传了就是子任务（自动继承父任务的项目），不传就是顶层任务
+    pub parent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

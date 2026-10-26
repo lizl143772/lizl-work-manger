@@ -3,6 +3,8 @@ export type TaskStatus = 'todo' | 'in_progress' | 'completed';
 export interface Task {
   id: string;
   project_id: string;
+  /** 所属主任务 id；null 表示这是一条顶层任务，非 null 表示它是子任务 */
+  parent_id: string | null;
   title: string;
   description: string | null;
   status: TaskStatus;
@@ -60,6 +62,8 @@ export interface CreateTaskInput {
   project_id?: string;
   description?: string;
   priority?: number;
+  /** 父任务 id：传了就是子任务（自动继承父任务的项目）；不传就是顶层任务 */
+  parent_id?: string;
 }
 
 export interface TaskQuery {

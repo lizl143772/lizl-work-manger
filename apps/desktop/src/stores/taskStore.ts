@@ -5,6 +5,7 @@ import type { Task, TaskStatus, DateRangeKey, TaskSortKey } from '../types/task'
 import { DATE_RANGE_OPTIONS, DEFAULT_TASK_SORT, dateRangeToFrom } from '../types/task';
 import { useProjectStore } from './projectStore';
 import { useSettingsStore } from './settingsStore';
+import { useSubtaskStore } from './subtaskStore';
 
 export const useTaskStore = defineStore('task', () => {
   const tasks = ref<Task[]>([]);
@@ -16,6 +17,7 @@ export const useTaskStore = defineStore('task', () => {
 
   const projectStore = useProjectStore();
   const settingsStore = useSettingsStore();
+  const subtaskStore = useSubtaskStore();
 
   /** 时间范围筛选改为由 settingsStore 统一持久化，这里只做只读投影 */
   const dateRange = computed(() => settingsStore.settings.dateRange);
@@ -78,6 +80,9 @@ export const useTaskStore = defineStore('task', () => {
       };
       const res = await api.listTasks(query);
       tasks.value = res.items;
+      // 子任务一并取回：卡片上的进度徽标与展开区的子任务列表都靠它。
+      // 取不到也不该影响任务列表本身，所以这里吞掉错误。
+      await subtaskStore.loadAll().catch(() => {});
     } catch (e: any) {
       error.value = e.message || '加载任务失败';
     } finally {
@@ -184,7 +189,9 @@ export const useTaskStore = defineStore('task', () => {
     try {
       await api.deleteTask(id);
       await projectStore.loadCounts();
-      
+      // 主任务删除会连带软删除它的子任务，刷新一下分组数据（失败不影响删除结果）
+      await subtaskStore.loadAll().catch(() => {});
+
       if (undoTimeout.value) clearTimeout(undoTimeout.value);
       undoTimeout.value = window.setTimeout(() => {
         lastDeletedTask.value = null;
@@ -203,6 +210,8 @@ export const useTaskStore = defineStore('task', () => {
       if (undoTimeout.value) clearTimeout(undoTimeout.value);
       await loadTasks();
       await projectStore.loadCounts();
+      // 恢复主任务时子任务也一起回来
+      await subtaskStore.loadAll().catch(() => {});
     } catch (e) {}
   }
 

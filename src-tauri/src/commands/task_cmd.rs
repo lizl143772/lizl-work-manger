@@ -11,6 +11,14 @@ pub fn list_tasks(state: State<AppState>, query: TaskQuery) -> CommandResult<tod
     Ok(res)
 }
 
+/// 列出子任务；`parent_id` 传空表示返回全部子任务（前端在本地按主任务分组）
+#[tauri::command]
+pub fn list_subtasks(state: State<AppState>, parent_id: Option<String>) -> CommandResult<Vec<Task>> {
+    let db = state.db.lock().unwrap();
+    let res = db.list_subtasks(parent_id.as_deref())?;
+    Ok(res)
+}
+
 #[tauri::command]
 pub fn create_task(state: State<AppState>, input: CreateTaskInput) -> CommandResult<Task> {
     let db = state.db.lock().unwrap();

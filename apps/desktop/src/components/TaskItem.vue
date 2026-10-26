@@ -2,20 +2,30 @@
 import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue';
 import type { Task, TaskStatus } from '../types/task';
 import { useTaskStore } from '../stores/taskStore';
+import { useSubtaskStore } from '../stores/subtaskStore';
 import { useUiStore } from '../stores/uiStore';
 import { useProjectStore } from '../stores/projectStore';
-import { Circle, CheckCircle2, PlayCircle, Trash2, Flag, X, Clock, Calendar, Check, ChevronRight } from 'lucide-vue-next';
+import { Circle, CheckCircle2, PlayCircle, Trash2, Flag, X, Clock, Calendar, Check, ChevronRight, ListChecks } from 'lucide-vue-next';
 import { formatDuration, taskDurationText } from '../lib/duration';
+import SubtaskSection from './SubtaskSection.vue';
 import Vditor from 'vditor';
 import 'vditor/dist/index.css';
 import { marked } from 'marked';
 
 const props = defineProps<{ task: Task }>();
 const taskStore = useTaskStore();
+const subtaskStore = useSubtaskStore();
 const uiStore = useUiStore();
 const projectStore = useProjectStore();
 
 const isExpanded = computed(() => taskStore.expandedTaskId === props.task.id);
+
+/** 本任务的子任务（子任务不联动主任务状态，只作展示与提醒） */
+const mySubtasks = computed(() => subtaskStore.of(props.task.id));
+const subtaskDone = computed(() => mySubtasks.value.filter(t => t.status === 'completed').length);
+const allSubtasksDone = computed(
+  () => mySubtasks.value.length > 0 && subtaskDone.value === mySubtasks.value.length
+);
 
 const editTitle = ref(props.task.title);
 const editDesc = ref(props.task.description || '');
@@ -545,6 +555,22 @@ const deleteFromMenu = () => {
               <Clock class="w-3 h-3" />
               <span>{{ durationText }}</span>
             </span>
+            <span
+              v-if="mySubtasks.length"
+              class="flex items-center space-x-1 px-1.5 py-0.5 rounded-md bg-slate-50 border border-slate-100 text-slate-500"
+              :title="`子任务进度 ${subtaskDone}/${mySubtasks.length}`"
+            >
+              <ListChecks class="w-3 h-3" />
+              <span class="tabular-nums">{{ subtaskDone }}/{{ mySubtasks.length }}</span>
+            </span>
+            <span
+              v-if="allSubtasksDone && task.status !== 'completed'"
+              class="flex items-center space-x-1 px-1.5 py-0.5 rounded-md bg-emerald-50 border border-emerald-100 text-emerald-600"
+              title="子任务已全部完成，主任务状态需手动修改"
+            >
+              <CheckCircle2 class="w-3 h-3" />
+              <span>子任务已全部完成</span>
+            </span>
           </div>
         </div>
       </div>
@@ -568,7 +594,10 @@ const deleteFromMenu = () => {
       <div class="mb-4">
         <div ref="vditorContainer" class="!border-slate-200 !rounded-lg !shadow-sm !bg-slate-50 min-h-[150px]"></div>
       </div>
-      
+
+      <!-- Subtasks -->
+      <SubtaskSection :parent-id="task.id" />
+
       <!-- Actions: Bottom Left -->
       <div class="flex items-center space-x-3 pt-1 pr-10">
         <button 
