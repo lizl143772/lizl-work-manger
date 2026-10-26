@@ -13,7 +13,8 @@ export const useTaskStore = defineStore('task', () => {
   const error = ref<string | null>(null);
   const undoTimeout = ref<number | null>(null);
   const lastDeletedTask = ref<Task | null>(null);
-  const expandedTaskId = ref<string | null>(null);
+  /** 右侧抽屉里正在查看的任务 id；null 表示抽屉关闭 */
+  const openTaskId = ref<string | null>(null);
 
   const projectStore = useProjectStore();
   const settingsStore = useSettingsStore();
@@ -32,19 +33,14 @@ export const useTaskStore = defineStore('task', () => {
     () => DATE_RANGE_OPTIONS.find(o => o.key === dateRange.value)?.label ?? '近半年'
   );
 
-  function toggleExpanded(id: string) {
-    if (expandedTaskId.value === id) {
-      expandedTaskId.value = null;
-    } else {
-      expandedTaskId.value = id;
-    }
+  /** 打开某个任务的详情抽屉 */
+  function openTask(id: string) {
+    openTaskId.value = id;
   }
 
-  /** 收起当前展开（选中）的任务卡片 */
-  function collapseExpanded() {
-    if (expandedTaskId.value !== null) {
-      expandedTaskId.value = null;
-    }
+  /** 关闭详情抽屉 */
+  function closeTask() {
+    openTaskId.value = null;
   }
 
   async function loadTasks() {
@@ -237,8 +233,8 @@ export const useTaskStore = defineStore('task', () => {
     moveTask,
     removeTask,
     undoDelete,
-    expandedTaskId,
-    toggleExpanded,
-    collapseExpanded
+    openTaskId,
+    openTask,
+    closeTask
   };
 });

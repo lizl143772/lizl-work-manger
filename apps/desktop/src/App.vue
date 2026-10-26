@@ -15,6 +15,7 @@ import TrashView from './components/TrashView.vue';
 import StatsView from './components/StatsView.vue';
 import SettingsView from './components/SettingsView.vue';
 import PasswordView from './components/PasswordView.vue';
+import TaskDetailDrawer from './components/TaskDetailDrawer.vue';
 import GlobalOverlays from './components/GlobalOverlays.vue';
 import { CheckCircle2, ListTodo, CalendarDays, Trash2, BarChart3, Settings, KeyRound } from 'lucide-vue-next';
 
@@ -44,6 +45,13 @@ onMounted(async () => {
   <div class="flex flex-col h-screen w-full bg-[#f4f4f5] text-slate-800 font-sans overflow-hidden">
     <!-- Global Overlays (Toasts/Modals) -->
     <GlobalOverlays />
+
+    <!-- Task Detail Drawer（点击任务卡片打开） -->
+    <TaskDetailDrawer
+      v-if="taskStore.openTaskId"
+      :task-id="taskStore.openTaskId"
+      @close="taskStore.closeTask()"
+    />
 
     <!-- Custom Title Bar -->
     <TitleBar />

@@ -9,7 +9,8 @@
 主要功能（详见 `README.md` 与截图 `docs/screenshot.png`）：
 
 - 任务管理：待办聚合列表、状态页签（全部/未开始/进行中）、优先级循环切换（无/低/中/高）、右键菜单、Vditor 所见即所得 Markdown 笔记、Ctrl+V 粘贴图片附件、时间规划与自动耗时计算、删除后 5 秒内可撤销
-- **子任务**：任务卡片展开后可直接快捷添加子任务（回车确认、可连续录入），子任务独立记录开始/完成时间与耗时；**子任务全部完成不会自动改主任务状态**，需手动修改，只作提示
+- **任务详情抽屉**：点击任务卡片从**右侧**滑出抽屉（540px，带遮罩，Esc / 点遮罩关闭），内含标题、状态、优先级、项目、时间、描述编辑（Vditor）与子任务管理
+- **子任务**：抽屉内可直接快捷添加子任务（回车确认、可连续录入），子任务独立记录开始/完成时间与耗时；**子任务全部完成不会自动改主任务状态**，需手动修改，只作提示
 - 多视图：任务列表、**日历视图**（按天聚合创建/完成活跃度）、**回收站**（软删除任务管理，支持按保留期自动清理）、**统计视图**、**设置视图**、**密码管理**、已完成列表
 - 密码管理：独立的「密码」视图，把账号密码当备忘录记录（名称 / 账号 / 密码 / 分类 / 备注 / 地址），支持关键字搜索、分类筛选、密码显示隐藏与一键复制；**密码在本机以明文保存在 SQLite 里**
 - 项目管理：8 种图标 × 7 种颜色，右键编辑/删除（任务自动移回收件箱），侧栏实时未完成任务数
@@ -37,7 +38,7 @@
 │       ├── components/      # Sidebar, TaskList, TaskItem, QuickInput, MiniMode, TitleBar,
 │       │                    # GlobalOverlays, CalendarView, TrashView, StatsView, SettingsView,
 │       │                    # PasswordView, PasswordEditDialog, SubtaskSection, TaskTimeModal,
-│       │                    # DateRangePicker（HelloWorld.vue 为脚手架遗留）
+│       │                    # TaskDetailDrawer, DateRangePicker（HelloWorld.vue 为脚手架遗留）
 │       ├── stores/          # Pinia：taskStore.ts, projectStore.ts, uiStore.ts, settingsStore.ts,
 │       │                    # passwordStore.ts, subtaskStore.ts
 │       ├── lib/             # api.ts（Tauri invoke 封装）、window.ts（置顶/小窗模式）、duration.ts（耗时格式化）

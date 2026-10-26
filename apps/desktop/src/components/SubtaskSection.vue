@@ -152,7 +152,7 @@ function timeTitle(sub: Task): string {
 
     <!-- 快捷添加 -->
     <div
-      class="flex items-center gap-2 px-1.5 py-1 rounded-lg transition-all focus-within:bg-white focus-within:ring-1 focus-within:ring-blue-200"
+      class="flex items-center gap-2 px-2 py-1.5 rounded-lg transition-all focus-within:bg-white focus-within:ring-1 focus-within:ring-blue-200"
     >
       <Plus class="w-3.5 h-3.5 text-slate-300 flex-shrink-0" />
       <input
@@ -161,7 +161,7 @@ function timeTitle(sub: Task): string {
         @keydown.enter="add"
         type="text"
         placeholder="添加子任务，回车确认"
-        class="flex-1 min-w-0 bg-transparent border-0 px-0 py-0 text-[13px] text-slate-700 placeholder:text-slate-400 focus:outline-none focus:ring-0"
+        class="flex-1 min-w-0 bg-transparent border-0 px-0 py-0.5 text-[13px] text-slate-700 placeholder:text-slate-400 focus:outline-none focus:ring-0"
       />
       <button
         v-if="newTitle.trim()"
@@ -173,17 +173,17 @@ function timeTitle(sub: Task): string {
     </div>
 
     <!-- 子任务列表 -->
-    <div v-if="total" ref="listRef" class="mt-1 space-y-0.5">
+    <div v-if="total" ref="listRef" class="mt-1.5 space-y-1">
       <div
         v-for="sub in subtasks"
         :key="sub.id"
-        class="group/sub flex items-center gap-2 rounded-lg px-1.5 py-1.5 hover:bg-white transition-colors"
+        class="group/sub flex items-center gap-2.5 rounded-lg px-2 py-2.5 hover:bg-white transition-colors"
       >
         <!-- 状态圆圈：与主任务一致，点一下循环 未开始 → 进行中 → 已完成 -->
         <button @click.stop="toggleStatus(sub)" class="flex-shrink-0 transition-transform active:scale-95 focus:outline-none">
-          <Circle v-if="sub.status === 'todo'" class="w-4 h-4 text-slate-300 hover:text-blue-500 transition-colors" />
-          <PlayCircle v-else-if="sub.status === 'in_progress'" class="w-4 h-4 text-blue-500" />
-          <CheckCircle2 v-else class="w-4 h-4 text-emerald-500" />
+          <Circle v-if="sub.status === 'todo'" class="w-[18px] h-[18px] text-slate-300 hover:text-blue-500 transition-colors" />
+          <PlayCircle v-else-if="sub.status === 'in_progress'" class="w-[18px] h-[18px] text-blue-500" />
+          <CheckCircle2 v-else class="w-[18px] h-[18px] text-emerald-500" />
         </button>
 
         <!-- 标题（可行内编辑） -->
@@ -195,12 +195,12 @@ function timeTitle(sub: Task): string {
           @keydown.esc="editingId = null"
           @blur="commitEdit(sub)"
           type="text"
-          class="flex-1 min-w-0 bg-white rounded px-1.5 py-0.5 text-[13px] text-slate-700 ring-1 ring-inset ring-blue-200 focus:outline-none"
+          class="flex-1 min-w-0 bg-white rounded px-1.5 py-1 text-[13px] text-slate-700 ring-1 ring-inset ring-blue-200 focus:outline-none"
         />
         <span
           v-else
           :class="[
-            'flex-1 min-w-0 text-[13px] truncate cursor-text',
+            'flex-1 min-w-0 text-[13px] leading-5 truncate cursor-text',
             sub.status === 'completed' ? 'text-slate-400 line-through' : 'text-slate-700'
           ]"
           :title="'点击可重命名'"

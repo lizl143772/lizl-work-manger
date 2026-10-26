@@ -1,15 +1,12 @@
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue';
+import { ref, computed } from 'vue';
 import type { Task, TaskStatus } from '../types/task';
 import { useTaskStore } from '../stores/taskStore';
 import { useSubtaskStore } from '../stores/subtaskStore';
 import { useUiStore } from '../stores/uiStore';
 import { useProjectStore } from '../stores/projectStore';
 import { Circle, CheckCircle2, PlayCircle, Trash2, Flag, X, Clock, Calendar, Check, ChevronRight, ListChecks } from 'lucide-vue-next';
-import { formatDuration, taskDurationText } from '../lib/duration';
-import SubtaskSection from './SubtaskSection.vue';
-import Vditor from 'vditor';
-import 'vditor/dist/index.css';
+import { taskDurationText } from '../lib/duration';
 import { marked } from 'marked';
 
 const props = defineProps<{ task: Task }>();
@@ -18,57 +15,12 @@ const subtaskStore = useSubtaskStore();
 const uiStore = useUiStore();
 const projectStore = useProjectStore();
 
-const isExpanded = computed(() => taskStore.expandedTaskId === props.task.id);
-
 /** 本任务的子任务（子任务不联动主任务状态，只作展示与提醒） */
 const mySubtasks = computed(() => subtaskStore.of(props.task.id));
 const subtaskDone = computed(() => mySubtasks.value.filter(t => t.status === 'completed').length);
 const allSubtasksDone = computed(
   () => mySubtasks.value.length > 0 && subtaskDone.value === mySubtasks.value.length
 );
-
-const editTitle = ref(props.task.title);
-const editDesc = ref(props.task.description || '');
-
-const formatTimeInput = (iso?: string | null) => {
-  if (!iso) return '';
-  const d = new Date(iso);
-  const tzOffset = d.getTimezoneOffset() * 60000;
-  return new Date(d.getTime() - tzOffset).toISOString().slice(0, 16);
-};
-
-const showTimeModal = ref(false);
-const editDueDate = ref(formatTimeInput(props.task.due_date));
-const editStartedAt = ref(formatTimeInput(props.task.started_at));
-const editCompletedAt = ref(formatTimeInput(props.task.completed_at));
-
-/**
- * 表单里「起点 → 完成时间」的精确秒数；两个前提缺一就返回 null。
- * 用时间戳现算而不是读 time_spent，是因为后者只存到分钟、显示不到秒。
- */
-const autoSpentSeconds = computed(() => {
-  const origin = editStartedAt.value || editDueDate.value;
-  if (!origin || !editCompletedAt.value) return null;
-  const start = new Date(origin).getTime();
-  const end = new Date(editCompletedAt.value).getTime();
-  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
-  return Math.max(0, Math.round((end - start) / 1000));
-});
-
-/** 落库用的分钟数（time_spent 是整数分钟）；算不出来就沿用原值 */
-const autoTimeSpent = computed(() =>
-  autoSpentSeconds.value === null
-    ? props.task.time_spent || 0
-    : Math.round(autoSpentSeconds.value / 60)
-);
-
-/** 表单里的耗时展示文案 */
-const autoSpentText = computed(() =>
-  autoSpentSeconds.value === null ? '' : formatDuration(autoSpentSeconds.value)
-);
-
-/** 卡片元数据行展示的耗时，同样优先用时间戳现算、精确到秒 */
-const durationText = computed(() => taskDurationText(props.task));
 
 const attachments = computed<string[]>(() => {
   if (!props.task.attachments) return [];
@@ -90,6 +42,9 @@ const formatDate = (iso: string) => {
   });
 };
 
+/** 卡片元数据行展示的耗时，优先用时间戳现算、精确到秒 */
+const durationText = computed(() => taskDurationText(props.task));
+
 const toggleStatus = () => {
   let next: TaskStatus = 'todo';
   if (props.task.status === 'todo') next = 'in_progress';
@@ -98,237 +53,19 @@ const toggleStatus = () => {
   taskStore.updateStatus(props.task.id, next);
 };
 
-/**
- * 是否存在未保存的改动。
- * 收起卡片（切换任务、点击外部）时也会触发保存，若无改动则直接跳过，
- * 避免无谓的 IPC 调用和整列表重渲染 —— 这是切换任务卡顿的主要来源之一。
- */
-const isDirty = computed(() => {
-  const t = editTitle.value.trim();
-  if (!t) return false;
-  return t !== props.task.title
-    || (editDesc.value.trim() || null) !== (props.task.description || null)
-    || editDueDate.value !== formatTimeInput(props.task.due_date)
-    || editStartedAt.value !== formatTimeInput(props.task.started_at)
-    || editCompletedAt.value !== formatTimeInput(props.task.completed_at)
-    || (autoTimeSpent.value || 0) !== (props.task.time_spent || 0);
-});
-
-const saveDetails = async () => {
-  if (!isDirty.value) return;
-  const t = editTitle.value.trim();
-  if (t) {
-    await taskStore.updateDetails(props.task.id, {
-      title: t,
-      description: editDesc.value.trim() || null,
-      due_date: editDueDate.value ? new Date(editDueDate.value).toISOString() : null,
-      started_at: editStartedAt.value ? new Date(editStartedAt.value).toISOString() : null,
-      completed_at: editCompletedAt.value ? new Date(editCompletedAt.value).toISOString() : null,
-      time_spent: autoTimeSpent.value > 0 ? autoTimeSpent.value : null
-    });
-  }
+/** 点击卡片 → 右侧抽屉打开任务详情 */
+const openDrawer = () => {
+  taskStore.openTask(props.task.id);
 };
 
-const saveTimeAndClose = () => {
-  saveDetails();
-  showTimeModal.value = false;
-};
-
-const vditorContainer = ref<HTMLElement | null>(null);
-let vditorInstance: Vditor | null = null;
-
-const toggleExpand = () => {
-  taskStore.toggleExpanded(props.task.id);
-};
-
-const handleVditorKeydown = (e: KeyboardEvent) => {
-  if (!vditorInstance || !vditorContainer.value) return;
-
-  // Auto-word selection for formatting (Ctrl+B, Ctrl+I, Ctrl+U)
-  if (e.ctrlKey && !e.altKey && !e.shiftKey) {
-    const key = e.key.toLowerCase();
-    if (key === 'b' || key === 'i' || key === 'u') {
-      const sel = window.getSelection();
-      if (sel && sel.isCollapsed) {
-        e.preventDefault();
-        sel.modify('extend', 'backward', 'word');
-        const text = sel.toString();
-        if (text.trim().length > 0) {
-          if (key === 'b') document.execCommand('bold');
-          else if (key === 'i') document.execCommand('italic');
-          else if (key === 'u') document.execCommand('underline');
-        } else {
-          // No text, trigger Vditor's native toolbar button if available
-          const btnName = key === 'b' ? 'bold' : key === 'i' ? 'italic' : 'strike';
-          const btn = vditorInstance.vditor?.toolbar?.elements?.[btnName]?.firstElementChild as HTMLElement;
-          if (btn) btn.click();
-          else if (key === 'b') vditorInstance.insertValue('****');
-          else if (key === 'i') vditorInstance.insertValue('**');
-        }
-        sel.collapseToEnd();
-        return;
-      }
-    }
-  }
-
-  // Ctrl+1 ~ Ctrl+6 Headings
-  if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key >= '1' && e.key <= '6') {
-    e.preventDefault();
-    document.execCommand('formatBlock', false, `H${e.key}`);
-    return;
-  }
-
-  // Ctrl+0 Paragraph
-  if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key === '0') {
-    e.preventDefault();
-    document.execCommand('formatBlock', false, 'P');
-    return;
-  }
-
-  // Ctrl+Shift+M Math
-  if (e.ctrlKey && e.shiftKey && (e.key === 'm' || e.key === 'M')) {
-    e.preventDefault();
-    vditorInstance.insertValue('$$\n\n$$');
-    return;
-  }
-
-  // Ctrl+Shift+K Code Block
-  if (e.ctrlKey && e.shiftKey && (e.key === 'k' || e.key === 'K')) {
-    e.preventDefault();
-    vditorInstance.insertValue('```\n\n```');
-    return;
-  }
-
-  // Ctrl+Shift+Q Quote
-  if (e.ctrlKey && e.shiftKey && (e.key === 'q' || e.key === 'Q')) {
-    e.preventDefault();
-    document.execCommand('formatBlock', false, 'BLOCKQUOTE');
-    return;
-  }
-
-  // Ctrl+Shift+[ Ordered List
-  if (e.ctrlKey && e.shiftKey && e.code === 'BracketLeft') {
-    e.preventDefault();
-    document.execCommand('insertOrderedList');
-    return;
-  }
-
-  // Ctrl+Shift+] Unordered List
-  if (e.ctrlKey && e.shiftKey && e.code === 'BracketRight') {
-    e.preventDefault();
-    document.execCommand('insertUnorderedList');
-    return;
-  }
-
-  // Ctrl+Shift+X Task List
-  if (e.ctrlKey && e.shiftKey && (e.key === 'x' || e.key === 'X')) {
-    e.preventDefault();
-    vditorInstance.insertValue('- [ ] ');
-    return;
-  }
-
-  // ~~~~ quick code block on Enter
-  if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey) {
-    const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0) return;
-    const node = sel.anchorNode;
-    if (node && node.nodeType === 3) {
-      const text = node.textContent || '';
-      if (/^~{3,4}$/.test(text.trim()) || /^`{3,4}$/.test(text.trim())) {
-        e.preventDefault();
-        const range = document.createRange();
-        range.selectNodeContents(node);
-        sel.removeAllRanges();
-        sel.addRange(range);
-        document.execCommand('delete');
-        vditorInstance.insertValue('```\n\n```');
-        return;
-      }
-    }
-  }
-};
-
-watch(isExpanded, async (val) => {
-  if (val) {
-    editTitle.value = props.task.title;
-    editDesc.value = props.task.description || '';
-    // 展开时对齐当前任务状态，避免显示上一次遗留的时间
-    editDueDate.value = formatTimeInput(props.task.due_date);
-    editStartedAt.value = formatTimeInput(props.task.started_at);
-    editCompletedAt.value = formatTimeInput(props.task.completed_at);
-
-    await nextTick();
-    // 等待渲染期间可能已被收起（快速连续切换任务），此时不再创建编辑器，
-    // 否则实例会挂在已卸载的容器上造成泄漏
-    if (!isExpanded.value) return;
-    if (vditorContainer.value && !vditorInstance) {
-      vditorInstance = new Vditor(vditorContainer.value, {
-        mode: 'ir',
-        value: editDesc.value,
-        cache: { enable: false },
-        outline: { enable: false, position: 'left' },
-        toolbar: ['headings', 'bold', 'italic', 'strike', '|', 'list', 'ordered-list', 'check', '|', 'quote', 'code', 'inline-code', 'table', '|', 'undo', 'redo'],
-        height: 'auto',
-        minHeight: 150,
-        input(value) {
-          editDesc.value = value;
-        },
-        blur() {
-          saveDetails();
-        },
-        upload: {
-          handler(files) {
-            onUploadImg(files);
-            return null;
-          }
-        }
-      });
-      // Attach the keydown listener to support Typora shortcuts
-      vditorContainer.value.addEventListener('keydown', handleVditorKeydown, true);
-    }
-  } else {
-    saveDetails();
-    if (vditorInstance) {
-      if (vditorContainer.value) {
-        vditorContainer.value.removeEventListener('keydown', handleVditorKeydown, true);
-      }
-      vditorInstance.destroy();
-      vditorInstance = null;
-    }
-  }
-});
-
-/**
- * 顶部的状态按钮会直接改库里的开始/完成时间与耗时（绕过卡片），
- * 卡片展开期间必须跟着回填，否则「时间规划」里会显示上一个旧的时间。
- */
-watch(
-  () => [props.task.due_date, props.task.started_at, props.task.completed_at],
-  () => {
-    if (!isExpanded.value) return;
-    editDueDate.value = formatTimeInput(props.task.due_date);
-    editStartedAt.value = formatTimeInput(props.task.started_at);
-    editCompletedAt.value = formatTimeInput(props.task.completed_at);
-  }
-);
-
-onBeforeUnmount(() => {
-  // 卸载前保存未落库的编辑内容，并销毁编辑器实例，避免残留
-  saveDetails();
-  if (vditorInstance) {
-    vditorContainer.value?.removeEventListener('keydown', handleVditorKeydown, true);
-    vditorInstance.destroy();
-    vditorInstance = null;
-  }
-});
+// ---------- 图片附件（Ctrl+V 粘贴） ----------
 
 const onPaste = async (e: ClipboardEvent) => {
-  if (!isExpanded.value) return;
   const items = e.clipboardData?.items;
   if (!items || items.length === 0) return;
-  
+
   const newImages: string[] = [];
-  
+
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     if (item.type.startsWith('image/') || item.kind === 'file') {
@@ -343,27 +80,9 @@ const onPaste = async (e: ClipboardEvent) => {
       }
     }
   }
-  
+
   if (newImages.length > 0) {
     e.preventDefault();
-    const current = [...attachments.value, ...newImages];
-    await taskStore.updateDetails(props.task.id, { attachments: JSON.stringify(current) });
-  }
-};
-
-const onUploadImg = async (files: Array<File>) => {
-  const newImages: string[] = [];
-  for (const file of files) {
-    if (file.type.startsWith('image/')) {
-      const reader = new FileReader();
-      const p = new Promise<string>((resolve) => {
-        reader.onload = (ev) => resolve(ev.target?.result as string);
-      });
-      reader.readAsDataURL(file);
-      newImages.push(await p);
-    }
-  }
-  if (newImages.length > 0) {
     const current = [...attachments.value, ...newImages];
     await taskStore.updateDetails(props.task.id, { attachments: JSON.stringify(current) });
   }
@@ -486,11 +205,11 @@ const deleteFromMenu = () => {
 </script>
 
 <template>
-  <div 
-    class="group relative flex flex-col px-4 py-3 mx-6 mb-3 bg-white rounded-xl border shadow-[0_1px_2px_rgba(0,0,0,0.02)] hover:shadow-sm transition-all duration-200 cursor-pointer"
-    :class="[cardBorderClass, !isExpanded ? 'min-h-[88px]' : '']"
+  <div
+    class="group relative flex flex-col px-4 py-3 mx-6 mb-3 bg-white rounded-xl border shadow-[0_1px_2px_rgba(0,0,0,0.02)] hover:shadow-sm transition-all duration-200 cursor-pointer min-h-[88px]"
+    :class="cardBorderClass"
     :data-task-item="task.id"
-    @click="toggleExpand"
+    @click="openDrawer"
     @contextmenu.prevent="onContextMenu"
     @paste="onPaste"
     tabindex="0"
@@ -502,38 +221,29 @@ const deleteFromMenu = () => {
         <PlayCircle v-else-if="task.status === 'in_progress'" class="w-5 h-5 text-blue-500" />
         <CheckCircle2 v-else class="w-5 h-5 text-emerald-500" />
       </button>
-      
+
       <div class="flex-1 min-w-0">
-        
-        <!-- Expanded Title Edit -->
-        <div v-if="isExpanded" @click.stop>
-          <input 
-            v-model="editTitle" 
-            @change="saveDetails"
-            @keydown.enter="($event.target as HTMLInputElement).blur()"
-            type="text"
-            class="w-full bg-transparent border-0 px-0 py-0 text-[15px] font-medium text-slate-800 focus:outline-none focus:ring-0 mb-2"
-            placeholder="任务标题"
-          />
-        </div>
-        
-        <!-- Collapsed Title Display -->
-        <span v-else 
+
+        <!-- Title -->
+        <span
           :class="[
-            'text-[15px] font-medium block transition-colors duration-200', 
+            'text-[15px] font-medium block transition-colors duration-200',
             task.status === 'completed' ? 'text-slate-400' : 'text-slate-800'
           ]"
         >
           {{ task.title }}
         </span>
-        
-        <!-- Quick Metadata & Rendered Markdown when collapsed -->
-        <div v-if="!isExpanded">
+
+        <!-- Quick Metadata & Rendered Markdown -->
+        <div>
           <div v-if="renderedMarkdown" class="prose prose-sm prose-slate max-w-none prose-p:my-1 prose-ul:my-1 prose-ol:my-1 opacity-70 mb-2 line-clamp-3 text-[13px]" v-html="renderedMarkdown"></div>
-          
+
           <div class="flex flex-wrap items-center gap-3 mt-1.5 pr-10 text-[11px] text-slate-400">
             <span v-if="showProjectBadge" class="flex items-center space-x-1 px-1.5 py-0.5 rounded-md bg-slate-50 border border-slate-100 text-slate-500" :title="'所属项目: ' + taskProject!.name">
-              <span class="w-1.5 h-1.5 rounded-full flex-shrink-0" :style="{ backgroundColor: taskProject!.color }"></span>
+              <span
+                class="w-1.5 h-1.5 rounded-full flex-shrink-0"
+                :style="{ backgroundColor: taskProject!.color }"
+              ></span>
               <span>{{ taskProject!.name }}</span>
             </span>
             <span class="flex items-center space-x-1" title="录入时间">
@@ -575,9 +285,8 @@ const deleteFromMenu = () => {
         </div>
       </div>
 
-      <!-- Collapsed Priority Toggle -->
+      <!-- Priority Toggle -->
       <button
-        v-if="!isExpanded"
         @click.stop="changePriority"
         :class="['ml-3 mt-0.5 flex-shrink-0 flex items-center space-x-1 text-[11px] px-2 py-1 rounded-md border font-medium transition-colors', priorityInfo.color]"
         title="切换优先级"
@@ -586,43 +295,7 @@ const deleteFromMenu = () => {
         <span>{{ priorityInfo.text }}</span>
       </button>
     </div>
-    
-    <!-- Expanded Area -->
-    <div v-if="isExpanded" class="mt-2 pl-9" @click.stop>
-      
-      <!-- Vditor WYSIWYG Editor -->
-      <div class="mb-4">
-        <div ref="vditorContainer" class="!border-slate-200 !rounded-lg !shadow-sm !bg-slate-50 min-h-[150px]"></div>
-      </div>
 
-      <!-- Subtasks -->
-      <SubtaskSection :parent-id="task.id" />
-
-      <!-- Actions: Bottom Left -->
-      <div class="flex items-center space-x-3 pt-1 pr-10">
-        <button 
-          @click.stop="changePriority" 
-          :class="['flex items-center space-x-1 text-xs px-2 py-1 rounded-md border font-medium transition-colors', priorityInfo.color]"
-          title="切换优先级"
-        >
-          <Flag class="w-3 h-3" :class="priorityInfo.iconColor" />
-          <span>{{ priorityInfo.text }}</span>
-        </button>
-
-        <button 
-          @click.stop="showTimeModal = true" 
-          class="flex items-center space-x-1 px-2 py-1 text-xs text-slate-500 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-md transition-colors"
-          title="编辑时间与耗时"
-        >
-          <Calendar class="w-3 h-3" />
-          <span>时间规划</span>
-        </button>
-        
-        <div class="flex-1"></div>
-        <span class="text-[11px] text-slate-400 italic">在卡片内使用 Ctrl+V 可直接上传图片</span>
-      </div>
-    </div>
-    
     <!-- Image Thumbnails (Always visible at bottom) -->
     <div v-if="attachments.length > 0" class="flex flex-wrap gap-2 mt-3 pl-9 pr-10">
       <div v-for="(img, idx) in attachments" :key="idx" class="relative group/img">
@@ -632,47 +305,6 @@ const deleteFromMenu = () => {
         </button>
       </div>
     </div>
-
-    <!-- Time Setting Modal (Local to TaskItem) -->
-    <Teleport to="body">
-      <Transition name="fade">
-        <div v-if="showTimeModal" class="fixed inset-0 z-[120] flex items-center justify-center p-4" data-no-collapse>
-          <div class="absolute inset-0 bg-slate-900/30 backdrop-blur-sm" @click="showTimeModal = false"></div>
-          
-          <div class="relative bg-white rounded-xl shadow-2xl border border-slate-100 w-full max-w-sm overflow-hidden p-6" @click.stop>
-            <h3 class="text-lg font-bold text-slate-900 mb-4">时间规划</h3>
-            
-            <div class="space-y-4">
-              <div>
-                <label class="block text-xs font-medium text-slate-500 mb-1">任务时间 (预定)</label>
-                <input v-model="editDueDate" type="datetime-local" class="w-full bg-slate-50 rounded-md px-3 py-2 text-sm text-slate-700 ring-1 ring-inset ring-slate-200 focus:ring-blue-500 focus:outline-none" />
-              </div>
-              <div>
-                <label class="block text-xs font-medium text-slate-500 mb-1">开始时间 (实际)</label>
-                <input v-model="editStartedAt" type="datetime-local" class="w-full bg-slate-50 rounded-md px-3 py-2 text-sm text-slate-700 ring-1 ring-inset ring-slate-200 focus:ring-blue-500 focus:outline-none" />
-                <p class="text-[10px] text-slate-400 mt-1">点左侧圆圈切到「进行中」时自动记录，可手动修正</p>
-              </div>
-              <div>
-                <label class="block text-xs font-medium text-slate-500 mb-1">完成时间 (实际)</label>
-                <input v-model="editCompletedAt" type="datetime-local" class="w-full bg-slate-50 rounded-md px-3 py-2 text-sm text-slate-700 ring-1 ring-inset ring-slate-200 focus:ring-blue-500 focus:outline-none" />
-              </div>
-              <div>
-                <label class="block text-xs font-medium text-slate-500 mb-1">耗时</label>
-                <div class="w-full bg-slate-100 rounded-md px-3 py-2 text-sm text-slate-500 ring-1 ring-inset ring-slate-200 cursor-not-allowed">
-                  {{ autoSpentText || '自动计算...' }}
-                </div>
-                <p class="text-[10px] text-slate-400 mt-1">耗时由完成时间减去开始时间自动计算得出；没有开始时间时改用任务时间</p>
-              </div>
-            </div>
-            
-            <div class="mt-6 flex justify-end space-x-3">
-              <button @click="showTimeModal = false" class="px-4 py-2 rounded-lg text-sm text-slate-600 hover:bg-slate-100">取消</button>
-              <button @click="saveTimeAndClose" class="px-4 py-2 rounded-lg text-sm text-white bg-blue-600 hover:bg-blue-700 shadow-sm">保存并关闭</button>
-            </div>
-          </div>
-        </div>
-      </Transition>
-    </Teleport>
 
     <!-- Context Menu -->
     <Teleport to="body">
@@ -791,16 +423,6 @@ const deleteFromMenu = () => {
 }
 .fade-enter-from,
 .fade-leave-to {
-  opacity: 0;
-}
-
-/* 二级菜单（右键菜单）淡入淡出 */
-.submenu-enter-active,
-.submenu-leave-active {
-  transition: opacity 0.12s ease;
-}
-.submenu-enter-from,
-.submenu-leave-to {
   opacity: 0;
 }
 </style>

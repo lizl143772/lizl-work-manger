@@ -240,7 +240,7 @@ const openTask = async (task: Task) => {
   projectStore.currentViewId = task.status === 'completed' ? 'completed' : task.project_id;
   await taskStore.loadTasks();
   if (taskStore.tasks.some(t => t.id === task.id)) {
-    taskStore.expandedTaskId = task.id;
+    taskStore.openTask(task.id);
   } else {
     uiStore.showMessage('该任务已被当前时间范围过滤，请调整时间范围后查看', 'info');
   }

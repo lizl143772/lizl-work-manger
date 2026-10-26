@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
+import { ref, computed, watch, onBeforeUnmount } from 'vue';
 import { useTaskStore } from '../stores/taskStore';
 import { useProjectStore } from '../stores/projectStore';
 import TaskItem from './TaskItem.vue';
@@ -102,25 +102,9 @@ const filteredTasks = computed(() => {
 });
 
 /**
- * 点击「当前展开的那张卡片」以外的任何区域，都收起当前展开的卡片。
- * 采用捕获阶段监听：内部元素即使写了 stopPropagation 也拦不住，
- * 保证列表空白、其他卡片、侧边栏、标题栏等任意位置点击都能收起。
+ * 任务详情由右侧抽屉承载（点击卡片打开），抽屉自带遮罩，点遮罩或按 Esc 关闭。
+ * 这里不再需要「点空白处收起卡片」的全局监听。
  */
-function onGlobalPointerDown(e: MouseEvent) {
-  const openId = taskStore.expandedTaskId;
-  if (!openId) return;
-  const target = e.target as Element | null;
-  if (!target || typeof target.closest !== 'function') return;
-  // 浮层（时间规划弹窗、右键菜单、图片预览、全局弹窗）内点击不收起
-  if (target.closest('[data-no-collapse]')) return;
-  // 点击任意任务卡片：交给卡片自身的展开/切换逻辑，
-  // 直接 A → B 一次切换，避免先收起（null）再展开造成的高度二次跳变
-  if (target.closest('[data-task-item]')) return;
-  taskStore.collapseExpanded();
-}
-
-onMounted(() => document.addEventListener('mousedown', onGlobalPointerDown, true));
-onBeforeUnmount(() => document.removeEventListener('mousedown', onGlobalPointerDown, true));
 </script>
 
 <template>
