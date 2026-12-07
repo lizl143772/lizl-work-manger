@@ -159,6 +159,8 @@ fn run_sync(service: &WorkManagerService, input: SyncInput) -> ServiceResult<Syn
                     let mut page_updated = 0u64;
                     let mut page_skipped = 0u64;
                     let mut page_snapshot = 0u64;
+                    let mut page_scoped = 0u64;
+                    let mut page_new = 0u64;
 
                     {
                         let guard = service.state_lock();
@@ -185,12 +187,14 @@ fn run_sync(service: &WorkManagerService, input: SyncInput) -> ServiceResult<Syn
                                 page_skipped += 1;
                                 continue;
                             }
+                            page_scoped += 1;
                             tasks_seen += 1;
                             if !seen.insert(remote.id.clone()) {
                                 // 分页重叠/跨执行重复：同一远端身份只落库一次。
                                 page_skipped += 1;
                                 continue;
                             }
+                            page_new += 1;
                             match guard.db.apply_remote_task(&site, remote, &mut warnings)? {
                                 ImportOutcome::Created(_) => page_created += 1,
                                 ImportOutcome::Updated(_) => page_updated += 1,
@@ -217,6 +221,13 @@ fn run_sync(service: &WorkManagerService, input: SyncInput) -> ServiceResult<Syn
                     snapshot_updates += page_snapshot;
 
                     if !page_data.has_more {
+                        break;
+                    }
+                    if page_scoped > 0 && page_new == 0 {
+                        errors.push(format!(
+                            "执行 {} 第 {} 页全是已处理数据但仍有更多页，已停止",
+                            execution_id, page
+                        ));
                         break;
                     }
                     if page >= MAX_PAGES {

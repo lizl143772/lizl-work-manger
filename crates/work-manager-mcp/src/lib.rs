@@ -620,6 +620,31 @@ mod tests {
     }
 
     #[test]
+    fn bridge_timeout_reports_server_may_still_run() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((_stream, _addr)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+        let err = post_json(
+            &format!("http://127.0.0.1:{port}/mcp"),
+            "token",
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+            1,
+        )
+        .expect_err("应超时");
+        assert_eq!(err.code, -32004);
+        assert!(err.message.contains("可能仍在执行"), "{}", err.message);
+        assert!(
+            err.message.contains("wm_list_operations"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
     fn multiple_live_instances_require_explicit_selection() {
         let _guard = ENV_LOCK.lock().unwrap();
         clear_env();

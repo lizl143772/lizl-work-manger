@@ -19,7 +19,7 @@ const permissions = ref<McpPermissions>({
 const saving = ref(false);
 
 const status = computed(() => integrationStore.mcpStatus);
-const liveInstances = computed(() => status.value?.instances ?? []);
+const liveInstances = computed(() => (status.value?.instances ?? []).filter(i => i.enabled));
 
 const permissionRows: { key: keyof McpPermissions; label: string; hint: string }[] = [
   {

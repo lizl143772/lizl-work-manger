@@ -144,32 +144,9 @@ pub fn load_preferences(app: &AppHandle) -> McpPreferences {
     let mut prefs = McpPreferences::default();
     if let Some(index) = index_file(app) {
         if let Some(value) = read_json::<serde_json::Value>(&index) {
-            if value.get("instances").is_none() {
-                let enabled = value
-                    .get("enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                let allow_write = value
-                    .get("allow_write")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let legacy_token = value
-                    .get("token")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let port = value
-                    .get("port")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u16)
-                    .unwrap_or(DEFAULT_MCP_PORT);
-                prefs.enabled = enabled;
-                prefs.preferred_port = if port == 0 { DEFAULT_MCP_PORT } else { port };
-                if allow_write {
-                    // 安全迁移：只给本地任务写，不同时打开 sync/publish。
-                    prefs.permissions.tasks_write_local = true;
-                    prefs.legacy_allow_write_migrated = true;
-                }
-                if let Some(token) = legacy_token {
+            if let Some(legacy) = preferences_from_legacy(&value) {
+                prefs = legacy;
+                if let Some(token) = value.get("token").and_then(|v| v.as_str()) {
                     if let Some(token_path) = token_file(app) {
                         let _ = write_atomic(&token_path, token.trim());
                     }
@@ -179,6 +156,44 @@ pub fn load_preferences(app: &AppHandle) -> McpPreferences {
     }
     let _ = save_preferences(app, &prefs);
     prefs
+}
+
+/// 旧版平铺配置 → 首选项。旧 `allow_write` 只迁移为本地任务写，
+/// 绝不隐式打开同步/发布/解除未知；索引文件（含 instances）不当作旧配置。
+fn preferences_from_legacy(value: &serde_json::Value) -> Option<McpPreferences> {
+    if value.get("instances").is_some() {
+        return None;
+    }
+    if value.get("enabled").is_none()
+        && value.get("allow_write").is_none()
+        && value.get("permissions").is_none()
+    {
+        return None;
+    }
+    let mut prefs = McpPreferences::default();
+    prefs.enabled = value
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let port = value
+        .get("port")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u16)
+        .unwrap_or(DEFAULT_MCP_PORT);
+    prefs.preferred_port = if port == 0 { DEFAULT_MCP_PORT } else { port };
+    if let Some(permissions) = value.get("permissions") {
+        if let Ok(perms) = serde_json::from_value::<McpPermissions>(permissions.clone()) {
+            prefs.permissions = perms;
+        }
+    } else if value
+        .get("allow_write")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        prefs.permissions.tasks_write_local = true;
+        prefs.legacy_allow_write_migrated = true;
+    }
+    Some(prefs)
 }
 
 pub fn save_preferences(app: &AppHandle, prefs: &McpPreferences) -> Result<(), String> {
@@ -299,4 +314,36 @@ pub fn list_instances(app: &AppHandle) -> Vec<InstanceEntry> {
 /// 测试/诊断：返回所有实例文件，包括 stale。
 pub fn list_all_instances(app: &AppHandle) -> Vec<InstanceEntry> {
     read_index(app).instances
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_allow_write_only_grants_local_task_write() {
+        let prefs = preferences_from_legacy(&serde_json::json!({
+            "enabled": true,
+            "allow_write": true,
+            "token": "t",
+            "port": 47831,
+            "url": "http://127.0.0.1:47831/mcp"
+        }))
+        .expect("旧版配置");
+        assert!(prefs.enabled);
+        assert!(prefs.legacy_allow_write_migrated);
+        assert!(prefs.permissions.tasks_write_local);
+        assert!(!prefs.permissions.sync_run, "不得隐式打开同步");
+        assert!(!prefs.permissions.zentao_publish, "不得隐式打开发布");
+        assert!(!prefs.permissions.resolve_unknown, "不得隐式打开解除");
+    }
+
+    #[test]
+    fn index_file_is_not_treated_as_legacy_preferences() {
+        assert!(preferences_from_legacy(&serde_json::json!({
+            "version": 2,
+            "instances": []
+        }))
+        .is_none());
+    }
 }

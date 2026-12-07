@@ -379,7 +379,7 @@ impl Database {
     ) -> Result<()> {
         let caps = serde_json::to_string(capabilities).unwrap_or_else(|_| "[]".into());
         self.conn.execute(
-            "UPDATE integration_sites SET cli_version = ?1, server_version = ?2, capabilities_json = ?3, updated_at = ?4 WHERE id = ?5",
+            "UPDATE integration_sites SET cli_version = ?1, server_version = COALESCE(?2, server_version), capabilities_json = ?3, updated_at = ?4 WHERE id = ?5",
             params![cli_version, server_version, caps, now_rfc3339(), id],
         )?;
         Ok(())
