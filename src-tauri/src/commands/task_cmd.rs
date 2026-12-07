@@ -27,6 +27,30 @@ pub fn get_task(state: State<AppState>, task_id: String) -> CommandResult<Task> 
     Ok(state.service.get_task_full(&task_id)?)
 }
 
+/// 统一内容视图（干净 Markdown + 结构化附件元数据）；与 MCP `wm_get_task` 同源。
+#[tauri::command]
+pub fn get_task_content(
+    state: State<AppState>,
+    task_id: String,
+    include_raw: Option<bool>,
+) -> CommandResult<todo_core::ContentView> {
+    Ok(state
+        .service
+        .get_task_content(&task_id, include_raw.unwrap_or(false))?)
+}
+
+/// 采用远端保真正文（清除冲突标记）；只有用户显式触发。
+#[tauri::command]
+pub fn adopt_remote_content(
+    state: State<AppState>,
+    task_id: String,
+    expected_revision: Option<i64>,
+) -> CommandResult<Task> {
+    Ok(state
+        .service
+        .adopt_remote_content(&task_id, expected_revision)?)
+}
+
 #[tauri::command]
 pub fn create_task(state: State<AppState>, input: CreateTaskInput) -> CommandResult<Task> {
     Ok(state.service.create_task(input, None)?)

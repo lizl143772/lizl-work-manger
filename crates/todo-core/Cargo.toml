@@ -11,3 +11,7 @@ uuid = { version = "1.8", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 thiserror = "1.0"
+sha2 = "0.10"
+# 可靠 HTML 解析（html5ever + CSS 选择器）。与 tauri/wry 已使用的版本一致，
+# 本机缓存可离线编译；关闭默认 markdown 特性，只用 DOM 解析。
+dom_query = { version = "0.28", default-features = false }

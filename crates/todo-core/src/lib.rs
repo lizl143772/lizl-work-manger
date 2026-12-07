@@ -23,6 +23,7 @@ pub use models::task::{
     ActivityItem, BreakdownBucket, CreateTaskInput, DailyActivity, Task, TaskPage, TaskQuery,
     TaskStats, TaskStatus,
 };
+pub use services::content::{AttachmentMeta, ContentFormat, ContentView};
 pub use services::{
     DataSpaceSnapshot, McpRuntimeConfig, ServiceAppInfo, ServiceError, ServiceResult, SpaceBinding,
     WorkManagerService,

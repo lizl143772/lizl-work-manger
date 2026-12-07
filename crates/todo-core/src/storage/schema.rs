@@ -493,5 +493,31 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    if version < 14 {
+        // item112 统一内容模型：
+        // - content_format 显式声明 description 的真实格式（html/markdown/plain/unknown）；
+        // - raw_remote_html 保留远端保真 HTML（与 remote_snapshots 的“最近一次远端 JSON”区分）；
+        // - content_hash 是 (content_format, description) 的 SHA-256 指纹；
+        // - last_synced_desc_hash 记录上次从远端落地时的正文指纹，用于判断本地是否编辑过；
+        // - remote_desc_conflict 标记“远端正文变化但本地也编辑过”，同步绝不静默覆盖。
+        //
+        // 存量 content_format 的安全回填不在这里用 SQL 一刀切：需要读
+        // remote_snapshots.base_json 里的 desc 与当前正文逐字比较，改由
+        // Database::backfill_content_metadata（Rust）在迁移后执行，可安全重复运行。
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "
+            ALTER TABLE tasks ADD COLUMN content_format TEXT;
+            ALTER TABLE tasks ADD COLUMN raw_remote_html TEXT;
+            ALTER TABLE tasks ADD COLUMN content_hash TEXT;
+            ALTER TABLE tasks ADD COLUMN last_synced_desc_hash TEXT;
+            ALTER TABLE tasks ADD COLUMN remote_desc_conflict INTEGER NOT NULL DEFAULT 0;
+
+            INSERT INTO schema_migrations (version) VALUES (14);
+            ",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

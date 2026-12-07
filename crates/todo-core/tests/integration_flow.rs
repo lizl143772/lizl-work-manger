@@ -1450,6 +1450,11 @@ fn clone_rejection_is_read_only_before_migration_and_recovery() {
             ALTER TABLE remote_links DROP COLUMN last_rechecked_at;
             ALTER TABLE remote_links DROP COLUMN last_error;
             ALTER TABLE remote_links DROP COLUMN origin;
+            ALTER TABLE tasks DROP COLUMN content_format;
+            ALTER TABLE tasks DROP COLUMN raw_remote_html;
+            ALTER TABLE tasks DROP COLUMN content_hash;
+            ALTER TABLE tasks DROP COLUMN last_synced_desc_hash;
+            ALTER TABLE tasks DROP COLUMN remote_desc_conflict;
             DELETE FROM schema_migrations WHERE version >= 11;
             ",
         )

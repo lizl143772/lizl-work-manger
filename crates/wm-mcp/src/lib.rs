@@ -94,6 +94,8 @@ impl McpHandler {
                 "tools": tools::tool_definitions(&self.service.mcp_config().permissions)
             })),
             "tools/call" => self.tools_call(&params),
+            "resources/list" => Ok(json!({"resources": []})),
+            "resources/read" => self.resources_read(&params),
             other => Err((-32601, format!("未知方法：{other}"))),
         };
 
@@ -116,7 +118,8 @@ impl McpHandler {
         json!({
             "protocolVersion": version,
             "capabilities": {
-                "tools": { "listChanged": false }
+                "tools": { "listChanged": false },
+                "resources": { "listChanged": false, "subscribe": false }
             },
             "serverInfo": {
                 "name": self.server_name,
@@ -142,6 +145,56 @@ impl McpHandler {
         }
         tools::call_tool(self, tools::ToolCall { name, arguments }).map_err(|e| (e.code, e.message))
     }
+
+    /// `resources/read`：只支持 `wm://tasks/<task_id>/attachments/<attachment_id>`。
+    /// 与 `wm_get_attachment` 共用同一读取实现；本地图片返回 blob，禅道图片返回
+    /// auth_required 的文本说明与只读链接。
+    fn resources_read(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let uri = params
+            .get("uri")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| (-32602, "resources/read 缺少 uri".to_string()))?;
+        let (task_id, attachment_id) = parse_attachment_uri(uri)
+            .ok_or_else(|| (-32602, format!("不支持的资源 URI：{uri}")))?;
+        let read = tools::read_attachment(&self.service, &task_id, &attachment_id, None)
+            .map_err(|e| (-32602, e.message))?;
+        match (read.read_state.as_str(), read.data_base64) {
+            ("inline_base64", Some(data)) => Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": read.mime.clone().unwrap_or_else(|| "application/octet-stream".into()),
+                    "blob": data
+                }]
+            })),
+            ("too_large", _) => Err((-32602, read.message)),
+            _ => {
+                let mut text = read.message.clone();
+                if let Some(url) = read.remote_url.as_deref() {
+                    text.push_str(&format!("\n远程只读链接：{url}"));
+                }
+                Ok(json!({
+                    "contents": [{
+                        "uri": uri,
+                        "mimeType": "text/plain",
+                        "text": text
+                    }]
+                }))
+            }
+        }
+    }
+}
+
+/// 解析 `wm://tasks/<task_id>/attachments/<attachment_id>`。
+fn parse_attachment_uri(uri: &str) -> Option<(String, String)> {
+    let rest = uri.strip_prefix("wm://tasks/")?;
+    let mut parts = rest.splitn(3, '/');
+    let task_id = parts.next()?.trim();
+    let kind = parts.next()?;
+    let attachment_id = parts.next()?.trim();
+    if task_id.is_empty() || kind != "attachments" || attachment_id.is_empty() {
+        return None;
+    }
+    Some((task_id.to_string(), attachment_id.to_string()))
 }
 
 fn result_response(id: Value, result: Value) -> String {

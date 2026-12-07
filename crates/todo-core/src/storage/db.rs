@@ -22,10 +22,10 @@ const CALENDAR_ITEMS_PER_DAY: usize = 10;
 
 /// 任务行的标准列清单。`map_task` 依赖这个顺序，新增字段时**只改这里**，
 /// 并把 `map_task` 的索引对应上，避免散落各处的 SELECT 漏列。
-const TASK_COLUMNS: &str = "id, project_id, parent_id, title, description, status, priority, due_date, completed_at, started_at, deleted_at, attachments, time_spent, sort_order, created_at, updated_at, revision, personal_note";
+const TASK_COLUMNS: &str = "id, project_id, parent_id, title, description, status, priority, due_date, completed_at, started_at, deleted_at, attachments, time_spent, sort_order, created_at, updated_at, revision, personal_note, content_format, content_hash, last_synced_desc_hash, remote_desc_conflict";
 
 /// 回收站/列表用：附件是粘贴图片的 base64，可能几百 KB，列表不展示图片就不取它
-const TASK_COLUMNS_WITHOUT_ATTACHMENTS: &str = "id, project_id, parent_id, title, description, status, priority, due_date, completed_at, started_at, deleted_at, NULL AS attachments, time_spent, sort_order, created_at, updated_at, revision, personal_note";
+const TASK_COLUMNS_WITHOUT_ATTACHMENTS: &str = "id, project_id, parent_id, title, description, status, priority, due_date, completed_at, started_at, deleted_at, NULL AS attachments, time_spent, sort_order, created_at, updated_at, revision, personal_note, content_format, content_hash, last_synced_desc_hash, remote_desc_conflict";
 
 /// 顶层任务（不含子任务）的过滤条件。
 ///
@@ -149,6 +149,7 @@ impl Database {
         let mut db = Self { conn };
         db.init_default_projects()?;
         db.init_data_space_meta()?;
+        db.backfill_content_metadata()?;
 
         Ok(db)
     }
@@ -340,6 +341,11 @@ impl Database {
             revision: row.get(16)?,
             personal_note: row.get(17)?,
             remote: None,
+            content_format: row.get(18)?,
+            content_hash: row.get(19)?,
+            last_synced_desc_hash: row.get(20)?,
+            remote_desc_conflict: row.get::<_, i32>(21)? != 0,
+            description_markdown: None,
         })
     }
 
@@ -358,6 +364,7 @@ impl Database {
                 _ => e.into(),
             })?;
         self.attach_remote_info(std::slice::from_mut(&mut task));
+        self.hydrate_content_markdown(std::slice::from_mut(&mut task));
         Ok(task)
     }
 
@@ -376,6 +383,16 @@ impl Database {
     }
 
     pub fn create_task(&self, input: CreateTaskInput) -> Result<Task> {
+        self.create_task_with_format(input, None)
+    }
+
+    /// 创建本地任务，并显式声明正文格式（markdown / plain）。
+    /// 不接受 html：HTML 只能来自远端同步，避免绕过统一清洗入口。
+    pub fn create_task_with_format(
+        &self,
+        input: CreateTaskInput,
+        content_format: Option<&str>,
+    ) -> Result<Task> {
         let title = input.title.trim().to_string();
         if title.is_empty() || title.len() > 500 {
             return Err(TodoError::ValidationError(
@@ -384,7 +401,7 @@ impl Database {
         }
 
         // 传了 parent_id 就是子任务：项目继承父任务，且只允许一层嵌套
-        // （子任务不能再有子任务，否则卡片里套卡片会很难用）。
+        // （子任务不能再有子任务，否则卡片里会套卡片，很难用）。
         let parent = match input.parent_id.as_deref() {
             Some(pid) => {
                 let parent = self.get_task(pid)?;
@@ -411,13 +428,26 @@ impl Database {
             return Err(TodoError::ValidationError("Priority must be 0-3".into()));
         }
 
+        // 本地写入默认 markdown；plain 用于纯文本。html 只允许同步写入。
+        let format = match crate::services::content::ContentFormat::parse(content_format) {
+            crate::services::content::ContentFormat::Html => {
+                return Err(TodoError::ValidationError(
+                    "本地创建不接受 html 正文；请使用 markdown 或 plain".into(),
+                ))
+            }
+            crate::services::content::ContentFormat::Plain => "plain",
+            _ => "markdown",
+        };
+        let content_hash =
+            crate::services::content::compute_content_hash(format, input.description.as_deref());
+
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
 
         self.conn.execute(
-            "INSERT INTO tasks (id, project_id, parent_id, title, description, status, priority, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'todo', ?6, ?7, ?8)",
-            params![id, project_id, input.parent_id, title, input.description, priority, now, now],
+            "INSERT INTO tasks (id, project_id, parent_id, title, description, status, priority, content_format, content_hash, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'todo', ?6, ?7, ?8, ?9, ?10)",
+            params![id, project_id, input.parent_id, title, input.description, priority, format, content_hash, now, now],
         )?;
 
         self.get_task(&id)
@@ -500,9 +530,34 @@ impl Database {
 
         // 外层 Some = 前端显式传了值（Some(None) 即传了 null，表示清空）；
         // 外层 None = 键没传，保留旧值。
+        let description_changed = input.description.is_some();
         let description = match input.description {
             Some(v) => v,
             None => task.description,
+        };
+        // 本地正文一经写入就明确声明格式（默认 markdown，可显式 plain）；
+        // 同步来的 html 只能被本地编辑覆盖为 markdown，不能反向写 html。
+        let (content_format, content_hash) = if description_changed {
+            let format = match crate::services::content::ContentFormat::parse(
+                input.content_format.as_deref(),
+            ) {
+                crate::services::content::ContentFormat::Html => {
+                    return Err(TodoError::ValidationError(
+                        "本地更新不接受 html 正文；请先用编辑态转换为 markdown".into(),
+                    ))
+                }
+                crate::services::content::ContentFormat::Plain => "plain",
+                _ => "markdown",
+            };
+            (
+                Some(format.to_string()),
+                Some(crate::services::content::compute_content_hash(
+                    format,
+                    description.as_deref(),
+                )),
+            )
+        } else {
+            (task.content_format, task.content_hash)
         };
         let attachments = match input.attachments {
             Some(v) => v,
@@ -530,10 +585,247 @@ impl Database {
         };
 
         self.conn.execute(
-            "UPDATE tasks SET title = ?1, description = ?2, attachments = ?3, due_date = ?4, completed_at = ?5, started_at = ?6, time_spent = ?7, personal_note = ?8, updated_at = ?9, revision = revision + 1 WHERE id = ?10",
-            params![title, description, attachments, due_date, completed_at, started_at, time_spent, personal_note, now, id]
+            "UPDATE tasks SET title = ?1, description = ?2, attachments = ?3, due_date = ?4, completed_at = ?5, started_at = ?6, time_spent = ?7, personal_note = ?8, content_format = ?9, content_hash = ?10, updated_at = ?11, revision = revision + 1 WHERE id = ?12",
+            params![title, description, attachments, due_date, completed_at, started_at, time_spent, personal_note, content_format, content_hash, now, id]
         )?;
         self.get_task(id)
+    }
+
+    /// 读取内容服务所需的原始输入（任务正文、格式、远端站点、快照附件元数据）。
+    pub fn load_content_source(
+        &self,
+        task_id: &str,
+    ) -> Result<crate::services::content::ContentSource> {
+        let (
+            description,
+            content_format,
+            raw_remote_html,
+            content_hash,
+            last_synced_desc_hash,
+            remote_desc_conflict,
+            attachments_json,
+        ): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i32,
+            Option<String>,
+        ) = self
+            .conn
+            .query_row(
+                "SELECT description, content_format, raw_remote_html, content_hash, last_synced_desc_hash, remote_desc_conflict, attachments FROM tasks WHERE id = ?1",
+                params![task_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    TodoError::NotFound(format!("Task {} not found", task_id))
+                }
+                _ => e.into(),
+            })?;
+
+        let mut site_id = None;
+        let mut site_base_url = None;
+        let mut remote_files = Vec::new();
+        let link: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT site_id, id FROM remote_links
+                 WHERE local_task_id = ?1 AND availability != 'ignored'
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((sid, link_id)) = link {
+            if let Ok(site) = self.get_site(&sid) {
+                site_base_url = Some(site.base_url.clone());
+            }
+            site_id = Some(sid);
+            let base_json: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT base_json FROM remote_snapshots WHERE link_id = ?1",
+                    params![link_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(raw) = base_json {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    remote_files = crate::services::content::parse_remote_files(&value);
+                }
+            }
+        }
+
+        Ok(crate::services::content::ContentSource {
+            task_id: task_id.to_string(),
+            description,
+            content_format,
+            raw_remote_html,
+            content_hash,
+            last_synced_desc_hash,
+            remote_desc_conflict: remote_desc_conflict != 0,
+            attachments_json,
+            site_id,
+            site_base_url,
+            remote_files,
+        })
+    }
+
+    /// 采用远端保真正文：覆盖本地 description 为远端 HTML，并清除冲突标记。
+    /// 只有用户/AI 显式调用；同步路径绝不自动覆盖已编辑的本地正文。
+    pub fn adopt_remote_description(
+        &self,
+        task_id: &str,
+        expected_revision: Option<i64>,
+    ) -> Result<Task> {
+        let task = self.get_task(task_id)?;
+        if let Some(expected) = expected_revision {
+            if expected != task.revision {
+                return Err(TodoError::StaleRevision(format!(
+                    "任务 revision 已从 {} 变为 {}，请刷新后重试",
+                    expected, task.revision
+                )));
+            }
+        }
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT raw_remote_html FROM tasks WHERE id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(raw) = raw else {
+            return Err(TodoError::Conflict("没有可采用的远端正文".into()));
+        };
+        let hash = crate::services::content::compute_content_hash("html", Some(raw.as_str()));
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE tasks SET description = ?1, content_format = 'html',
+                    content_hash = ?2, last_synced_desc_hash = ?2, remote_desc_conflict = 0,
+                    updated_at = ?3, revision = revision + 1
+             WHERE id = ?4",
+            params![raw, hash, now, task_id],
+        )?;
+        self.get_task(task_id)
+    }
+
+    /// 存量内容元数据回填：只在列仍为 NULL 时执行，可安全重复运行。
+    ///
+    /// 安全回填口径（绝不把用户已编辑的 Markdown 一刀切成 html）：
+    /// 1. 无远端链接的纯本地任务 → markdown（本应用编辑器原生格式）；
+    /// 2. 有远端链接且有快照，且当前 description 与快照 desc 完全一致 → html；
+    /// 3. 有链接但无快照，或正文已与快照不一致（本地编辑过）→ unknown。
+    fn backfill_content_metadata(&mut self) -> Result<()> {
+        let rows: Vec<(String, Option<String>, Option<String>)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, description, content_format FROM tasks
+                 WHERE content_format IS NULL OR content_hash IS NULL",
+            )?;
+            let iter = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            iter.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (task_id, description, existing_format) in rows {
+            let (format, last_synced) = match existing_format {
+                Some(format) => (format, None),
+                None => self.classify_legacy_content_format(&task_id, description.as_deref())?,
+            };
+            let hash =
+                crate::services::content::compute_content_hash(&format, description.as_deref());
+            self.conn.execute(
+                "UPDATE tasks SET content_format = ?1, content_hash = ?2,
+                        last_synced_desc_hash = COALESCE(last_synced_desc_hash, ?3)
+                 WHERE id = ?4",
+                params![format, hash, last_synced, task_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn classify_legacy_content_format(
+        &self,
+        task_id: &str,
+        description: Option<&str>,
+    ) -> Result<(String, Option<String>)> {
+        let link_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM remote_links
+                 WHERE local_task_id = ?1 AND availability != 'ignored'
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(link_id) = link_id else {
+            return Ok(("markdown".into(), None));
+        };
+        let base_json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT base_json FROM remote_snapshots WHERE link_id = ?1",
+                params![link_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = base_json else {
+            return Ok(("unknown".into(), None));
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+        let remote_desc = value.get("desc").and_then(|v| v.as_str());
+        if remote_desc == description {
+            let hash = crate::services::content::compute_content_hash("html", description);
+            Ok(("html".into(), Some(hash)))
+        } else {
+            // 即使当前正文已不是远端原文，也记录快照里的远端正文指纹，
+            // 供后续同步判断“远端是否又变了”，避免把历史正文误判成冲突。
+            let hash = crate::services::content::compute_content_hash("html", remote_desc);
+            Ok(("unknown".into(), Some(hash)))
+        }
+    }
+
+    /// 为任务填充派生 Markdown。仅 html/unknown 需要转换；
+    /// markdown/plain 前端直接使用 description，避免重复载荷。
+    fn hydrate_content_markdown(&self, tasks: &mut [Task]) {
+        for task in tasks.iter_mut() {
+            let format =
+                crate::services::content::ContentFormat::parse(task.content_format.as_deref());
+            if !matches!(
+                format,
+                crate::services::content::ContentFormat::Html
+                    | crate::services::content::ContentFormat::Unknown
+            ) {
+                continue;
+            }
+            let Some(description) = task.description.as_deref() else {
+                continue;
+            };
+            let site_id = task.remote.as_ref().map(|r| r.site_id.as_str());
+            let markdown = crate::services::content::normalized_markdown(
+                task.content_format.as_deref(),
+                Some(description),
+                site_id,
+                None,
+            );
+            if markdown != description {
+                task.description_markdown = Some(markdown);
+            }
+        }
     }
 
     pub fn move_task(&self, id: &str, project_id: &str) -> Result<Task> {
@@ -758,6 +1050,7 @@ impl Database {
             items.push(task?);
         }
         self.attach_remote_info(&mut items);
+        self.hydrate_content_markdown(&mut items);
 
         Ok(TaskPage {
             items,
@@ -794,6 +1087,7 @@ impl Database {
         for task in iter {
             items.push(task?);
         }
+        self.hydrate_content_markdown(&mut items);
         Ok(items)
     }
 
@@ -2195,8 +2489,8 @@ mod tests {
 
         assert_eq!(
             db.schema_version().expect("schema version"),
-            13,
-            "schema 版本应升到 13（v12 重核轮转/诊断字段，v13 来源 origin）"
+            14,
+            "schema 版本应升到 14（v13 来源 origin，v14 统一内容模型）"
         );
 
         let columns: i64 = db
@@ -2254,6 +2548,23 @@ mod tests {
             )
             .expect("origin column");
         assert_eq!(origin_col, 1, "v13 应追加来源 origin 列");
+        for column in [
+            "content_format",
+            "raw_remote_html",
+            "content_hash",
+            "last_synced_desc_hash",
+            "remote_desc_conflict",
+        ] {
+            let count: i64 = db
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = ?1",
+                    params![column],
+                    |row| row.get(0),
+                )
+                .expect("task content column");
+            assert_eq!(count, 1, "v14 应追加 tasks.{} 列", column);
+        }
 
         let count: u64 = db
             .conn
@@ -2669,9 +2980,306 @@ mod tests {
             .expect("backfill");
 
         let proven = db.get_task(&imported).expect("get proven").remote.unwrap();
-        assert_eq!(proven.origin, "published", "succeeded outbox 可证明发布来源");
+        assert_eq!(
+            proven.origin, "published",
+            "succeeded outbox 可证明发布来源"
+        );
         let unknown = db.get_task(&unproven).expect("get unknown").remote.unwrap();
         assert_eq!(unknown.origin, "unknown", "无证明的关联不得猜成导入或发布");
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    // ---------- v14 统一内容模型 ----------
+
+    fn remote_with_desc(id: &str, status: &str, desc: &str) -> RemoteTaskData {
+        let mut remote = origin_remote(id, status);
+        remote.description = Some(desc.to_string());
+        remote.raw = json!({"id": id, "status": status, "desc": desc});
+        remote
+    }
+
+    /// 把临时库降级成 v12/v13 形态：删掉 v14 追加列（v12 时连 v13 的 origin 也删），
+    /// 再移除对应迁移记录，让下一次 Database::new 真正重跑迁移。
+    fn downgrade_below_v14(path: &std::path::Path, also_v13: bool) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE tasks DROP COLUMN content_format;
+             ALTER TABLE tasks DROP COLUMN raw_remote_html;
+             ALTER TABLE tasks DROP COLUMN content_hash;
+             ALTER TABLE tasks DROP COLUMN last_synced_desc_hash;
+             ALTER TABLE tasks DROP COLUMN remote_desc_conflict;
+             DELETE FROM schema_migrations WHERE version >= 14;",
+        )
+        .unwrap();
+        if also_v13 {
+            conn.execute_batch(
+                "ALTER TABLE remote_links DROP COLUMN origin;
+                 DELETE FROM schema_migrations WHERE version >= 13;",
+            )
+            .unwrap();
+        }
+        let _: (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+    }
+
+    fn seed_legacy_content_rows(db: &Database) -> (String, String, String) {
+        let site = origin_site(db);
+        let mut warnings = Vec::new();
+        // 远端正文与本地一致：升级后应回填 html。
+        let equal_id = match db
+            .apply_remote_task(
+                &site,
+                &remote_with_desc("501", "wait", "<p>相同正文</p>"),
+                &mut warnings,
+            )
+            .expect("apply equal")
+        {
+            ImportOutcome::Created(id) => id,
+            other => panic!("应创建，实际 {:?}", other),
+        };
+        // 远端有正文，但本地已被改写：升级后应回填 unknown，不能当 HTML。
+        let edited_id = match db
+            .apply_remote_task(
+                &site,
+                &remote_with_desc("502", "wait", "<p>远端旧正文</p>"),
+                &mut warnings,
+            )
+            .expect("apply edited")
+        {
+            ImportOutcome::Created(id) => id,
+            other => panic!("应创建，实际 {:?}", other),
+        };
+        db.update_task_details(
+            &edited_id,
+            TaskUpdateInput {
+                description: Some(Some("本地已改写".into())),
+                content_format: Some("markdown".into()),
+                ..Default::default()
+            },
+        )
+        .expect("local edit");
+        // 纯本地任务：应回填 markdown。
+        let local = db
+            .create_task(CreateTaskInput {
+                title: "纯本地".into(),
+                project_id: None,
+                description: Some("本地正文".into()),
+                priority: None,
+                parent_id: None,
+            })
+            .expect("local task");
+        (equal_id, edited_id, local.id)
+    }
+
+    fn assert_legacy_content_backfill(db: &Database, equal: &str, edited: &str, local: &str) {
+        let equal_task = db.get_task(equal).expect("equal task");
+        assert_eq!(
+            equal_task.content_format.as_deref(),
+            Some("html"),
+            "与快照 desc 完全一致的历史任务应回填 html"
+        );
+        assert_eq!(
+            equal_task.last_synced_desc_hash,
+            Some(crate::services::content::compute_content_hash(
+                "html",
+                Some("<p>相同正文</p>")
+            )),
+            "应记录可证实的远端正文指纹"
+        );
+        assert_eq!(equal_task.description.as_deref(), Some("<p>相同正文</p>"));
+
+        let edited_task = db.get_task(edited).expect("edited task");
+        assert_eq!(
+            edited_task.content_format.as_deref(),
+            Some("unknown"),
+            "正文与快照不一致时不得一刀切成 html"
+        );
+        assert_eq!(
+            edited_task.description.as_deref(),
+            Some("本地已改写"),
+            "迁移不得改写本地正文"
+        );
+
+        let local_task = db.get_task(local).expect("local task");
+        assert_eq!(local_task.content_format.as_deref(), Some("markdown"));
+        assert!(local_task.content_hash.is_some(), "存量正文应补算指纹");
+    }
+
+    #[test]
+    fn migrates_v13_to_v14_and_backfills_content_safely() {
+        let (db, path) = temp_db("v14_from_v13");
+        let (equal, edited, local) = seed_legacy_content_rows(&db);
+        drop(db);
+        downgrade_below_v14(&path, false);
+
+        // 真实重跑 v14 迁移 + Rust 回填。
+        let db = Database::new(&path).expect("reopen v13 -> v14");
+        assert_eq!(db.schema_version().unwrap(), 14);
+        assert_legacy_content_backfill(&db, &equal, &edited, &local);
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn migrates_v12_to_v14_in_one_open() {
+        let (db, path) = temp_db("v14_from_v12");
+        let (equal, edited, local) = seed_legacy_content_rows(&db);
+        drop(db);
+        downgrade_below_v14(&path, true);
+
+        let db = Database::new(&path).expect("reopen v12 -> v14");
+        assert_eq!(db.schema_version().unwrap(), 14, "v13 与 v14 应一次补齐");
+        assert_legacy_content_backfill(&db, &equal, &edited, &local);
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn sync_never_overwrites_locally_edited_description_and_marks_conflict() {
+        let (db, path) = temp_db("content_conflict");
+        let site = origin_site(&db);
+        let mut warnings = Vec::new();
+        let id = match db
+            .apply_remote_task(
+                &site,
+                &remote_with_desc("601", "wait", "<p>v1</p>"),
+                &mut warnings,
+            )
+            .expect("apply v1")
+        {
+            ImportOutcome::Created(id) => id,
+            other => panic!("应创建，实际 {:?}", other),
+        };
+
+        // 本地编辑为 Markdown。
+        db.update_task_details(
+            &id,
+            TaskUpdateInput {
+                description: Some(Some("本地 markdown".into())),
+                content_format: Some("markdown".into()),
+                ..Default::default()
+            },
+        )
+        .expect("local edit");
+
+        // 远端正文变化：不得覆盖本地，只更新 raw 并标记冲突。
+        db.apply_remote_task(
+            &site,
+            &remote_with_desc("601", "doing", "<p>v2</p>"),
+            &mut warnings,
+        )
+        .expect("apply v2");
+        let after = db.get_task(&id).expect("after v2");
+        assert_eq!(after.description.as_deref(), Some("本地 markdown"));
+        assert_eq!(after.content_format.as_deref(), Some("markdown"));
+        assert!(after.remote_desc_conflict, "远端变化应标记冲突");
+        let src = db.load_content_source(&id).expect("source");
+        assert_eq!(src.raw_remote_html.as_deref(), Some("<p>v2</p>"));
+        assert!(
+            crate::services::content::derive_view(&src, false).local_edited,
+            "本地正文已偏离上次同步指纹"
+        );
+
+        // 远端未再变化：冲突标记保持，不反复改写。
+        db.apply_remote_task(
+            &site,
+            &remote_with_desc("601", "doing", "<p>v2</p>"),
+            &mut warnings,
+        )
+        .expect("apply v2 again");
+        let still = db.get_task(&id).expect("still");
+        assert_eq!(still.description.as_deref(), Some("本地 markdown"));
+        assert!(still.remote_desc_conflict);
+
+        // 显式采用远端：覆盖本地并清除冲突。
+        let adopted = db
+            .adopt_remote_description(&id, Some(after.revision))
+            .expect("adopt remote");
+        assert_eq!(adopted.description.as_deref(), Some("<p>v2</p>"));
+        assert_eq!(adopted.content_format.as_deref(), Some("html"));
+        assert!(!adopted.remote_desc_conflict);
+        assert_eq!(adopted.content_hash, adopted.last_synced_desc_hash);
+
+        // 采用后本地未编辑，远端再变化应自动采用。
+        db.apply_remote_task(
+            &site,
+            &remote_with_desc("601", "doing", "<p>v3</p>"),
+            &mut warnings,
+        )
+        .expect("apply v3");
+        let v3 = db.get_task(&id).expect("v3");
+        assert_eq!(v3.description.as_deref(), Some("<p>v3</p>"));
+        assert!(!v3.remote_desc_conflict);
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn local_writes_declare_format_and_refresh_hash() {
+        let (db, path) = temp_db("content_local_write");
+        let task = db
+            .create_task(CreateTaskInput {
+                title: "本地".into(),
+                project_id: None,
+                description: Some("# 标题".into()),
+                priority: None,
+                parent_id: None,
+            })
+            .expect("create");
+        assert_eq!(task.content_format.as_deref(), Some("markdown"));
+        let hash = task.content_hash.clone().expect("content hash");
+
+        let updated = db
+            .update_task_details(
+                &task.id,
+                TaskUpdateInput {
+                    description: Some(Some("纯文本".into())),
+                    content_format: Some("plain".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("update");
+        assert_eq!(updated.content_format.as_deref(), Some("plain"));
+        assert_ne!(updated.content_hash, Some(hash), "正文变化必须刷新指纹");
+        assert_eq!(
+            updated.content_hash,
+            Some(crate::services::content::compute_content_hash(
+                "plain",
+                Some("纯文本")
+            ))
+        );
+
+        // 只改标题不应改动正文格式/指纹。
+        let title_only = db
+            .update_task_details(
+                &task.id,
+                TaskUpdateInput {
+                    title: Some("新标题".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("title only");
+        assert_eq!(title_only.content_format.as_deref(), Some("plain"));
+        assert_eq!(title_only.content_hash, updated.content_hash);
+
+        // 本地写入拒绝 html。
+        let rejected = db.update_task_details(
+            &task.id,
+            TaskUpdateInput {
+                description: Some(Some("<p>x</p>".into())),
+                content_format: Some("html".into()),
+                ..Default::default()
+            },
+        );
+        assert!(rejected.is_err(), "本地更新不得写入 html");
 
         drop(db);
         cleanup(&path);

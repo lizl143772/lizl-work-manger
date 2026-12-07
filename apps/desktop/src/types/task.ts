@@ -27,6 +27,42 @@ export interface Task {
   personal_note: string | null;
   /** 已关联的禅道远端身份 */
   remote?: RemoteLinkInfo | null;
+  /** 正文真实格式：html / markdown / plain / unknown */
+  content_format?: string | null;
+  /** 远端正文已更新但本地也编辑过（不静默覆盖） */
+  remote_desc_conflict?: boolean;
+  /** 后端派生的干净 Markdown（仅 html/unknown 且与原文不同时填充） */
+  description_markdown?: string | null;
+}
+
+/** 统一内容视图（与 MCP wm_get_task 同源） */
+export interface TaskContentAttachment {
+  id: string;
+  uri: string;
+  source: 'zentao' | 'local' | 'external' | string;
+  placement: string;
+  site_id?: string;
+  file_id?: string;
+  ext?: string;
+  filename?: string;
+  mime?: string;
+  size_bytes?: number;
+  read_state: 'inline_base64' | 'auth_required' | 'external_url' | 'unverified' | string;
+  remote_path?: string;
+  remote_url?: string;
+  local_index?: number;
+}
+
+export interface TaskContentView {
+  task_id: string;
+  content_format: 'html' | 'markdown' | 'plain' | 'unknown' | string;
+  normalized_markdown: string;
+  derived_from_html: boolean;
+  raw_available: boolean;
+  local_edited: boolean;
+  remote_desc_conflict: boolean;
+  attachments: TaskContentAttachment[];
+  raw_remote_html?: string;
 }
 
 export interface TaskUpdateInput {
@@ -40,6 +76,8 @@ export interface TaskUpdateInput {
   time_spent?: number | null;
   /** 个人备注 */
   personal_note?: string | null;
+  /** 本地写入正文时声明格式（Vditor 输出 Markdown） */
+  content_format?: 'markdown' | 'plain';
   /** 乐观并发：传入时必须与当前 revision 一致 */
   expected_revision?: number;
 }

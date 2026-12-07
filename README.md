@@ -20,7 +20,9 @@
 - **右侧抽屉**：点击任意任务卡片，右侧滑出详情面板（540px 宽，带遮罩，Esc 或点遮罩关闭）
 - **标题可改**：抽屉顶部标题直接输入即改，失焦自动保存
 - **状态切换**：未开始 / 进行中 / 已完成三档分段按钮，切换即自动打点开始与完成时间
-- **描述编辑**：内置 Vditor 所见即所得 Markdown 编辑器，支持 Ctrl+V 粘贴图片
+- **描述编辑（阅读/编辑双模式）**：同步任务默认进入「阅读」态，正文经安全清洗后排版显示；点「编辑」才进入 Vditor，且只编辑 Markdown 基准（HTML 源会先归一为 Markdown，不会把原始 HTML 灌进编辑器），支持 Ctrl+V 粘贴图片
+- **禅道图片占位**：正文里的站内图片显示为「📷 附件 #ID（禅道图片，需登录查看）」徽标与结构化卡片，提供只读的「在浏览器打开查看」链接，不再裂图或泄漏裸 HTML
+- **远端正文冲突**：远端正文更新但本地也编辑过时，保留本地内容并提示，可折叠查看远端原文或显式「采用远端正文」
 - **时间规划**：一屏看清任务时间、实际开始、完成与耗时，可随时手动修正
 - **移动项目**：底部下拉直接换项目，跟随主任务的子任务一起走
 
@@ -57,11 +59,19 @@
 - **桌面小窗模式**：默认 380×560（尺寸可在设置页自定义）紧凑小窗自动置顶，「进行中 / 未开始」快速切换，显示项目、时间与优先级色条，点圆圈即可开始/暂停任务
 - 保留最小化 / 最大化 / 关闭按钮
 
+## 正文格式、安全渲染与禅道图片
+
+- **统一内容模型**：任务的 `description` 是唯一编辑基准，数据库额外记录 `content_format`（`html` / `markdown` / `plain` / `unknown`）、远端保真 `raw_remote_html`、正文指纹 `content_hash` / `last_synced_desc_hash` 与冲突标记 `remote_desc_conflict`。干净 Markdown 由后端按需派生，**不回写正文**，页面与 AI（MCP）读的是同一份口径。
+- **安全渲染**：前端正文统一经 `marked` 渲染后再用 **DOMPurify** 清洗；任何远端 HTML 都不会未清洗直接进入 `v-html`。`<script>`、`onload=`、`onerror=`、`javascript:` 等都会被清除。
+- **禅道图片**：后端用真正的 HTML 解析器（html5ever）识别三种真实形态（`{91.png}` + alt 路由、外包 `<a>`、已展开的 `src`），统一改写为 `![附件 #N](zentao-file://<site_id>/N.ext)`，前端渲染为占位徽标/卡片，提供需登录的只读查看链接；解析不出文件 ID 时保留明确占位，绝不静默删图。
+- **同步不丢稿**：远端正文变化且本地已编辑时，只更新远端原文并标记冲突，绝不静默覆盖本地正文；可在详情里查看远端原文或显式「采用远端正文」。
+- **发布方向**：本地 Markdown/纯文本正文在发布预览阶段统一转为基础安全 HTML，预览看到的内容就是实际发给禅道 `--desc` 的内容。
+
 ## 技术栈
 
 | 层 | 技术 |
 |---|---|
-| 前端 | Vue 3 + TypeScript + Vite + Pinia + Tailwind CSS 4 + Vditor |
+| 前端 | Vue 3 + TypeScript + Vite + Pinia + Tailwind CSS 4 + Vditor + marked + DOMPurify |
 | 桌面端 | Tauri 2 |
 | 后端 | Rust（独立 crate `todo-core`，含同步/发布领域服务） |
 | 应用 MCP | Rust crate `wm-mcp`（JSON-RPC / Streamable HTTP）+ `work-manager-mcp`（stdio 桥） |
@@ -174,9 +184,11 @@ zentao profile            # 可查看/切换已保存账号
 - 鉴权：即使 localhost 也要求 Bearer token，并校验 Host/Origin；token 稳定保存在 `%APPDATA%\com.lizl.workmanager\mcp-token.txt`，不在界面或日志显示明文。无效 `MCP-Protocol-Version` 返回 HTTP 400。
 - **写权限按用途分开、默认全关**：本地任务写、同步执行、禅道发布/绑定、解除未知操作四项独立开关；旧版 `allow_write` 只迁移为「本地任务写」，不会隐式打开远端写。拒绝时返回工具 `isError` + 结构化 `FORBIDDEN`，服务端每次调用都校验。
 - **写工具必须携带空间绑定**：`data_space_id` + `expected_generation`（先调用 `wm_app_info` 获取）。缺省直接拒绝；切库后（包括切回同一 space_id 的新 generation）旧请求被拒绝，不能静默写当前库。读请求可省略绑定，但返回当前身份。
-- 工具：`wm_app_info`、`wm_list_projects`、`wm_list_tasks`、`wm_get_task`、`wm_list_subtasks`、`wm_get_zentao_context`、`wm_prepare_publish`、`wm_publish_task`、`wm_bind_remote_task`、`wm_sync_now`、`wm_resolve_unknown_operation`、`wm_get_operation`、`wm_create_task`、`wm_update_task`。
+- 工具：`wm_app_info`、`wm_list_projects`、`wm_list_tasks`、`wm_get_task`、`wm_get_attachment`、`wm_list_subtasks`、`wm_get_zentao_context`、`wm_prepare_publish`、`wm_publish_task`、`wm_bind_remote_task`、`wm_sync_now`、`wm_resolve_unknown_operation`、`wm_get_operation`、`wm_create_task`、`wm_update_task`。
 - **结构化来源**：`wm_list_tasks` / `wm_get_task` 每条任务带 `remote` 对象（`provider` / `origin` / `remote_id` / `web_url` / `availability` / `last_synced_at` 等），`origin` 取值 `imported`（同步导入）/ `published`（本地发布）/ `bound`（手动绑定）/ `unknown`（历史关联不可证），与界面标签一致；AI 判断来源应读这些字段，不要从标题或正文猜测。`wm_get_task` 的文本摘要也会写明来源。列表默认不含正文与附件，来源字段不受影响，权限约束不变。
-- `wm_get_task` 正文默认最多返回 8000 字符，可用 `max_description_chars` / `description_offset` 分段读取，返回值带 `description_has_more` 与 `next_description_offset`。
+- **正文格式契约**：`wm_get_task` 默认返回后端派生的干净 Markdown（`normalized_markdown`），不再是远端原始 HTML；同时返回 `content` 元数据（`source_format` / `derived_from_html` / `raw_available` / `local_edited` / `remote_desc_conflict`）。正文最多返回 8000 字符，可用 `max_description_chars` / `description_offset` 分段读取，带 `description_has_more` 与 `next_description_offset`；`include_raw=true` 时另按同样上限分页返回 `raw_remote_html`（远端保真原文）。
+- **附件按需读取**：`wm_get_task` 的 `attachments` 只给元数据（`id` / `uri` / `source` / `site_id` / `file_id` / `mime` / `read_state` / `remote_url`），**绝不内联 base64**。用 `wm_get_attachment(task_id, attachment_id, max_bytes?)` 按需取：本地粘贴图片（`source=local`）在字节上限内返回 MCP `image` content（默认 2 MiB、硬上限 5 MiB，超限返回 `ATTACHMENT_TOO_LARGE`）；禅道站内图片（`source=zentao`）返回 `read_state=auth_required` 与只读 `remote_url`（需登录禅道，CLI 0.4.4 无下载命令），不伪造图片、不读凭据、不做 OCR；外站图片只给链接。也可用 `resources/read` 读取 `wm://tasks/<task_id>/attachments/<attachment_id>`。
+- **写正文格式**：`wm_create_task` / `wm_update_task` 的 `description_format` 只接受 `markdown`（默认）或 `plain`，**拒绝 `html`**；兼容别名 `description_markdown`，与 `description` 同时传会报冲突错误。`wm_update_task` 只修改本地，不触碰远端禅道。
 - 不暴露密码、任意 SQL、shell、任意路径工具；写操作全部走与页面相同的 Rust 领域服务。
 - 应用未启动时桥返回清晰的 `APP_UNAVAILABLE`；不会隐式启动应用窗口。stdio 读超时可配置（默认 300 秒，`WM_MCP_TIMEOUT_SECS` 或设置页），超时会提示“服务端可能仍在运行，请用 wm_get_operation / 同步中心查询，不要重复发布”。
 
@@ -217,3 +229,4 @@ Orca / 其他 MCP 客户端（stdio）示例：
 
 - 默认位置：应用数据目录下的 `data/tasks.db`（即 `%APPDATA%\com.lizl.workmanager\data\tasks.db`）
 - 开发模式下默认用仓库里的 `data/tasks.dev.db`
+- 数据库结构由版本化迁移维护（当前 schema v14）。v14 为任务正文追加内容模型字段；存量数据升级时会按「无远端关联=markdown / 与远端快照完全一致=html / 其余=unknown」安全回填，不会把用户已编辑的 Markdown 误判成 HTML。

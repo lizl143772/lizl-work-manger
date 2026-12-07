@@ -150,6 +150,43 @@ pub(crate) fn prepare_publish_impl(
         }
     }
 
+    // 发布方向格式契约：禅道 desc 是富文本字段，本地 Markdown 不能原样直发，
+    // 否则 `#`/`-` 会被当普通文本。这里统一在预览阶段转换，预览里看到的就是
+    // 实际发出去的字符串；不绕过既有预览/幂等/权限链路。
+    let description = match fields.description.clone() {
+        Some(explicit) => Some(explicit),
+        None => match task.description.clone() {
+            Some(text) => {
+                let format =
+                    crate::services::content::ContentFormat::parse(task.content_format.as_deref());
+                match format {
+                    crate::services::content::ContentFormat::Html => Some(text),
+                    crate::services::content::ContentFormat::Markdown => {
+                        warnings
+                            .push("本地正文为 Markdown，已在预览中转换为基础 HTML 后发布".into());
+                        Some(crate::services::content::markdown_to_html(&text))
+                    }
+                    crate::services::content::ContentFormat::Plain => {
+                        warnings.push("本地正文为纯文本，已在预览中转换为基础 HTML 后发布".into());
+                        Some(crate::services::content::markdown_to_html(&text))
+                    }
+                    crate::services::content::ContentFormat::Unknown => {
+                        if crate::services::content::looks_like_html(&text) {
+                            Some(text)
+                        } else {
+                            warnings.push(
+                                "本地正文格式未知且不含 HTML 结构，已在预览中按纯文本转换为 HTML"
+                                    .into(),
+                            );
+                            Some(crate::services::content::markdown_to_html(&text))
+                        }
+                    }
+                }
+            }
+            None => None,
+        },
+    };
+
     let payload = CreateRemoteTaskPayload {
         name: task.title.clone(),
         execution_id: input.execution_id,
@@ -161,10 +198,7 @@ pub(crate) fn prepare_publish_impl(
         estimate_hours: fields.estimate_hours,
         module_id: fields.module_id,
         story_id: fields.story_id,
-        description: fields
-            .description
-            .clone()
-            .or_else(|| task.description.clone()),
+        description,
         parent_id: None,
     };
     let payload_json = serde_json::to_string(&payload)

@@ -8,7 +8,7 @@ import { useProjectStore } from '../stores/projectStore';
 import { Circle, CheckCircle2, PlayCircle, Trash2, Flag, X, Clock, Calendar, Check, ChevronRight, ListChecks, Link2 } from 'lucide-vue-next';
 import { taskDurationText } from '../lib/duration';
 import { remoteSourceLabel } from '../lib/remoteSource';
-import { marked } from 'marked';
+import { renderTaskSummary } from '../lib/contentRender';
 
 const props = defineProps<{ task: Task }>();
 const taskStore = useTaskStore();
@@ -33,8 +33,7 @@ const attachments = computed<string[]>(() => {
 });
 
 const renderedMarkdown = computed(() => {
-  if (!props.task.description) return '';
-  return marked.parse(props.task.description, { gfm: true, breaks: true }) as string;
+  return renderTaskSummary(props.task);
 });
 
 const formatDate = (iso: string) => {

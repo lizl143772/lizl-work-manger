@@ -57,7 +57,7 @@ pub fn tool_definitions(permissions: &todo_core::McpPermissions) -> Value {
         read_tool(
             "wm_list_tasks",
             "列出任务",
-            "分页列出本地任务摘要（默认不含正文与附件）。可按项目、状态、关键字、时间、站点与远端状态筛选。每条任务的 remote 字段是结构化来源（provider/origin/remote_id/web_url/availability/last_synced_at），判断禅道来源请读 remote.origin（imported=同步导入/published=本地发布/bound=手动绑定/unknown=历史关联）与 remote.provider，不要从标题或正文猜测。",
+            "分页列出本地任务摘要（默认不含正文、派生正文与附件，绝不内联 base64，避免膨胀上下文）。需要正文时再用 wm_get_task。可按项目、状态、关键字、时间、站点与远端状态筛选。每条任务的 remote 字段是结构化来源（provider/origin/remote_id/web_url/availability/last_synced_at），判断禅道来源请读 remote.origin（imported=同步导入/published=本地发布/bound=手动绑定/unknown=历史关联）与 remote.provider，不要从标题或正文猜测。",
             json!({"type":"object","properties":{
                 "data_space_id":{"type":"string"},
                 "project_id":{"type":"string"},
@@ -77,14 +77,26 @@ pub fn tool_definitions(permissions: &todo_core::McpPermissions) -> Value {
         read_tool(
             "wm_get_task",
             "读取任务",
-            "读取单个任务；include_description=false 时不返回正文。返回 revision 与结构化来源 remote（provider/origin/remote_id/web_url/availability/last_synced_at）：origin 表示关联建立方式（imported=禅道同步导入/published=本地发布/bound=手动绑定/unknown=历史关联不可证），来源标签与界面显示一致；不要依据标题/正文推断来源。",
+            "读取单个任务，默认返回干净、可分页的 normalized Markdown 正文（不是远端原始 HTML），并附 content 元数据与 attachments 结构化元数据（不含任何 base64）。content.source_format 表示原始格式（html/markdown/plain/unknown），local_edited/remote_desc_conflict 提示正文是否在本地编辑过、远端是否也有更新。远端图片为站内占位（read_state=auth_required），用 wm_get_attachment 按需读取元数据/本地图片；不会自动 OCR。include_raw=true 时另按同样字符上限分页返回 raw_remote_html（远端保真原文）。返回 revision 与结构化来源 remote，来源请读 remote.origin/provider，不要从标题或正文猜测。",
             json!({"type":"object","properties":{
                 "data_space_id":{"type":"string"},
                 "task_id":{"type":"string"},
-                "include_description":{"type":"boolean"},
+                "include_description":{"type":"boolean","description":"是否返回正文，默认 true"},
+                "include_raw":{"type":"boolean","description":"是否同时返回远端保真 HTML 原文，默认 false"},
                 "max_description_chars":{"type":"integer","minimum":1,"maximum":50000},
                 "description_offset":{"type":"integer","minimum":0}
             },"required":["task_id"]}),
+        ),
+        read_tool(
+            "wm_get_attachment",
+            "按需读取附件",
+            "按 wm_get_task 返回的 attachment_id 读取单个附件。source=local 的本地粘贴图片在字节上限内返回 MCP image content（默认 2 MiB，硬上限 5 MiB），超限返回结构化错误，不做未请求的 OCR。source=zentao 的站内图片当前 CLI 无下载能力且需要登录态，返回 read_state=auth_required 与安全只读 remote_url，不伪造图片、不静默失败；source=external 只返回外链。",
+            json!({"type":"object","properties":{
+                "data_space_id":{"type":"string"},
+                "task_id":{"type":"string"},
+                "attachment_id":{"type":"string"},
+                "max_bytes":{"type":"integer","minimum":1,"maximum":5242880}
+            },"required":["task_id","attachment_id"]}),
         ),
         read_tool(
             "wm_list_subtasks",
@@ -145,13 +157,15 @@ pub fn tool_definitions(permissions: &todo_core::McpPermissions) -> Value {
         tools.push(write_tool(
             "wm_create_task",
             "创建本地任务",
-            "创建本地草稿（离线可用）。必须携带 data_space_id + expected_generation。idempotency_key 相同的重复调用返回同一任务；不同内容返回 IDEMPOTENCY_CONFLICT。",
+            "创建本地草稿（离线可用）。必须携带 data_space_id + expected_generation。description_format 只接受 markdown（默认）或 plain，明确拒绝 html；也可用别名 description_markdown，但与 description 同时传入会报冲突。idempotency_key 相同的重复调用返回同一任务；不同内容返回 IDEMPOTENCY_CONFLICT。",
             json!({"type":"object","properties":{
                 "data_space_id":{"type":"string"},
                 "expected_generation":{"type":"integer","minimum":1},
                 "title":{"type":"string"},
                 "project_id":{"type":"string"},
                 "description":{"type":"string"},
+                "description_format":{"type":"string","enum":["markdown","plain"],"description":"正文格式，默认 markdown；不接受 html"},
+                "description_markdown":{"type":"string","description":"description 的兼容别名；不得与 description 同时传入"},
                 "priority":{"type":"integer","minimum":0,"maximum":3},
                 "parent_id":{"type":"string"},
                 "idempotency_key":{"type":"string"}
@@ -161,7 +175,7 @@ pub fn tool_definitions(permissions: &todo_core::McpPermissions) -> Value {
         tools.push(write_tool(
             "wm_update_task",
             "更新本地任务",
-            "必须携带 data_space_id + expected_generation。按 expected_revision 做乐观并发更新；null 表示清空，缺省表示不修改。",
+            "必须携带 data_space_id + expected_generation。只修改本地，不触碰远端禅道。按 expected_revision 做乐观并发更新；null 表示清空，缺省表示不修改。写入正文时 description_format 只接受 markdown（默认）或 plain，拒绝 html；可用 description_markdown 别名（不得与 description 同时传入）。",
             json!({"type":"object","properties":{
                 "data_space_id":{"type":"string"},
                 "expected_generation":{"type":"integer","minimum":1},
@@ -169,6 +183,8 @@ pub fn tool_definitions(permissions: &todo_core::McpPermissions) -> Value {
                 "expected_revision":{"type":"integer"},
                 "title":{"type":["string","null"]},
                 "description":{"type":["string","null"]},
+                "description_format":{"type":"string","enum":["markdown","plain"],"description":"正文格式，默认 markdown；不接受 html"},
+                "description_markdown":{"type":["string","null"],"description":"description 的兼容别名；不得与 description 同时传入"},
                 "due_date":{"type":["string","null"]},
                 "completed_at":{"type":["string","null"]},
                 "started_at":{"type":["string","null"]},
@@ -358,6 +374,7 @@ pub fn call_tool(handler: &McpHandler, call: ToolCall) -> Result<Value, RpcError
         "wm_list_projects" => list_projects(handler, &args),
         "wm_list_tasks" => list_tasks(handler, &args),
         "wm_get_task" => get_task(handler, &args),
+        "wm_get_attachment" => get_attachment(handler, &args),
         "wm_list_subtasks" => list_subtasks(handler, &args),
         "wm_get_zentao_context" => get_context(handler, &args),
         "wm_prepare_publish" => prepare_publish(handler, &args),
@@ -524,10 +541,11 @@ fn list_tasks(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError>
         remote_state: get_str(args, "remote_state"),
     };
     let result = service.list_tasks(query)?;
-    // MCP 列表默认不返回正文与附件。
+    // MCP 列表默认不返回正文、派生正文与附件（base64）。
     let mut items = result.items;
     for task in items.iter_mut() {
         task.description = None;
+        task.description_markdown = None;
         task.attachments = None;
     }
     let has_more = (page as u64 * limit as u64) < result.total;
@@ -562,37 +580,51 @@ fn get_task(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
     let service = handler.service();
     let task_id =
         get_str(args, "task_id").ok_or_else(|| ServiceError::validation("缺少 task_id"))?;
-    let include_description = get_bool(args, "include_description").unwrap_or(false);
+    let include_description = get_bool(args, "include_description").unwrap_or(true);
+    let include_raw = get_bool(args, "include_raw").unwrap_or(false);
     let max_chars = get_u32(args, "max_description_chars")
         .unwrap_or(8000)
-        .clamp(1, 50_000);
+        .clamp(1, 50_000) as usize;
     let offset = get_u32(args, "description_offset").unwrap_or(0) as usize;
 
-    let mut task = service.get_task(&task_id, include_description)?;
+    let mut task = service.get_task(&task_id, false)?;
     let revision = task.revision;
+    let view = service.get_task_content(&task_id, include_raw)?;
+
     let mut description_meta = Value::Null;
     if include_description {
-        if let Some(description) = task.description.take() {
-            let total = description.chars().count();
-            let start = offset.min(total);
-            let slice: String = description
-                .chars()
-                .skip(start)
-                .take(max_chars as usize)
-                .collect();
-            let returned = slice.chars().count();
-            let next = start + returned;
-            let has_more = next < total;
-            task.description = Some(slice);
-            description_meta = json!({
-                "description_total_chars": total,
-                "description_offset": start,
-                "description_returned_chars": returned,
-                "description_has_more": has_more,
-                "next_description_offset": if has_more { Some(next) } else { None }
-            });
-        }
+        let (slice, meta) =
+            paginate_text(&view.normalized_markdown, offset, max_chars, "description");
+        task.description = Some(slice);
+        description_meta = meta;
+    } else {
+        task.description = None;
     }
+    // 派生正文已经在 description 中以干净 Markdown 返回；不重复、不夹带 base64。
+    task.description_markdown = None;
+    task.attachments = None;
+
+    let content = json!({
+        "format": "markdown",
+        "source_format": view.content_format,
+        "derived_from_html": view.derived_from_html,
+        "raw_available": view.raw_available,
+        "local_edited": view.local_edited,
+        "remote_desc_conflict": view.remote_desc_conflict,
+        "normalized_markdown_chars": view.normalized_markdown.chars().count(),
+    });
+
+    let raw = if include_raw {
+        match view.raw_remote_html.as_deref() {
+            Some(text) => {
+                let (slice, meta) = paginate_text(text, offset, max_chars, "raw");
+                json!({"available": true, "text": slice, "meta": meta})
+            }
+            None => json!({"available": false, "text": Value::Null, "meta": Value::Null}),
+        }
+    } else {
+        Value::Null
+    };
 
     let origin_label = match task.remote.as_ref().map(|r| r.origin.as_str()) {
         Some("imported") => "禅道同步（同步导入）",
@@ -610,8 +642,42 @@ fn get_task(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
             r.availability
         )
     });
+    let attachment_hint = if view.attachments.is_empty() {
+        "无附件".to_string()
+    } else {
+        let ids: Vec<String> = view
+            .attachments
+            .iter()
+            .take(10)
+            .map(|a| {
+                format!(
+                    "{}（source={}, read_state={}）",
+                    a.id, a.source, a.read_state
+                )
+            })
+            .collect();
+        format!(
+            "共 {} 个附件：{}；附件不会内联 base64，请用 wm_get_attachment 按需读取（禅道图片需登录，返回 auth_required 与只读链接）",
+            view.attachments.len(),
+            ids.join("、")
+        )
+    };
+    let excerpt = if include_description {
+        let trimmed = view.normalized_markdown.trim();
+        let total = trimmed.chars().count();
+        let head: String = trimmed.chars().take(200).collect();
+        if total > 200 {
+            format!("；Markdown 摘要：{}…", head)
+        } else if total > 0 {
+            format!("；Markdown 摘要：{}", head)
+        } else {
+            "；正文为空".to_string()
+        }
+    } else {
+        "；正文未返回（include_description=false）".to_string()
+    };
     let text = format!(
-        "任务「{}」，状态 {}，revision {}；来源：{}{}{}。",
+        "任务「{}」，状态 {}，revision {}；来源：{}{}。正文格式 markdown（源 {}，由 HTML 派生：{}，本地编辑过：{}，远端正文冲突：{}）{}{}。",
         task.title,
         task.status.to_string(),
         revision,
@@ -620,16 +686,186 @@ fn get_task(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
             .as_ref()
             .map(|s| format!("（{}）", s))
             .unwrap_or_default(),
-        if description_meta.is_null() {
+        view.content_format,
+        view.derived_from_html,
+        view.local_edited,
+        view.remote_desc_conflict,
+        excerpt,
+        if attachment_hint.is_empty() {
             String::new()
         } else {
-            "；正文已按大小限制返回，可用 description_offset 继续读取".to_string()
+            format!("；{}", attachment_hint)
         }
     );
+
     Ok(tool_ok(
-        json!({"task": task, "revision": revision, "description_meta": description_meta}),
+        json!({
+            "task": task,
+            "revision": revision,
+            "content": content,
+            "attachments": view.attachments,
+            "description_meta": description_meta,
+            "raw": raw,
+        }),
         &text,
     ))
+}
+
+/// 按字符分页，返回切片与统一的 meta（description_* / raw_*）。
+fn paginate_text(text: &str, offset: usize, max_chars: usize, prefix: &str) -> (String, Value) {
+    let total = text.chars().count();
+    let start = offset.min(total);
+    let slice: String = text.chars().skip(start).take(max_chars).collect();
+    let returned = slice.chars().count();
+    let next = start + returned;
+    let has_more = next < total;
+    let mut meta = serde_json::Map::new();
+    meta.insert(format!("{}_total_chars", prefix), json!(total));
+    meta.insert(format!("{}_offset", prefix), json!(start));
+    meta.insert(format!("{}_returned_chars", prefix), json!(returned));
+    meta.insert(format!("{}_has_more", prefix), json!(has_more));
+    meta.insert(
+        format!("next_{}_offset", prefix),
+        if has_more { json!(next) } else { Value::Null },
+    );
+    (slice, Value::Object(meta))
+}
+
+/// 单个附件的读取结果。工具与 MCP `resources/read` 共用。
+pub struct AttachmentRead {
+    pub attachment: todo_core::AttachmentMeta,
+    pub size_bytes: Option<u64>,
+    pub mime: Option<String>,
+    /// 仅 local 图片在大小上限内才有值。
+    pub data_base64: Option<String>,
+    pub read_state: String,
+    pub remote_url: Option<String>,
+    pub message: String,
+}
+
+/// 按需读取附件。绝不下载远端图片、不读取凭据、不做 OCR。
+pub fn read_attachment(
+    service: &Arc<WorkManagerService>,
+    task_id: &str,
+    attachment_id: &str,
+    max_bytes: Option<u64>,
+) -> Result<AttachmentRead, ServiceError> {
+    let view = service.get_task_content(task_id, false)?;
+    let attachment = view
+        .attachments
+        .iter()
+        .find(|a| a.id == attachment_id)
+        .cloned()
+        .ok_or_else(|| {
+            ServiceError::not_found(format!("附件 {} 不存在或不属于该任务", attachment_id))
+        })?;
+    // 默认 2 MiB，硬上限 5 MiB。
+    let limit = max_bytes
+        .unwrap_or(2 * 1024 * 1024)
+        .clamp(1, 5 * 1024 * 1024);
+    match attachment.source.as_str() {
+        "local" => {
+            let index = attachment
+                .local_index
+                .ok_or_else(|| ServiceError::validation("本地附件缺少索引"))?;
+            let raw = service
+                .with_db(|db| db.get_task(task_id))?
+                .attachments
+                .unwrap_or_default();
+            let items: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+            let url = items
+                .get(index)
+                .ok_or_else(|| ServiceError::not_found("本地附件数据已不存在"))?;
+            let (mime, data) = url
+                .strip_prefix("data:")
+                .and_then(|rest| rest.split_once(";base64,"))
+                .map(|(m, d)| (m.trim().to_string(), d.trim().to_string()))
+                .ok_or_else(|| ServiceError::validation("本地附件不是可直接读取的 base64 图片"))?;
+            let size = todo_core::services::content::estimate_base64_bytes(&data);
+            if size > limit {
+                return Ok(AttachmentRead {
+                    attachment,
+                    size_bytes: Some(size),
+                    mime: Some(mime),
+                    data_base64: None,
+                    read_state: "too_large".into(),
+                    remote_url: None,
+                    message: format!(
+                        "附件约 {} 字节，超过本次上限 {} 字节；可提高 max_bytes（硬上限 5 MiB）",
+                        size, limit
+                    ),
+                });
+            }
+            Ok(AttachmentRead {
+                attachment,
+                size_bytes: Some(size),
+                mime: Some(mime),
+                data_base64: Some(data),
+                read_state: "inline_base64".into(),
+                remote_url: None,
+                message: format!("返回本地图片（约 {} 字节）", size),
+            })
+        }
+        "zentao" => Ok(AttachmentRead {
+            attachment: attachment.clone(),
+            size_bytes: attachment.size_bytes,
+            mime: attachment.mime.clone(),
+            data_base64: None,
+            read_state: "auth_required".into(),
+            remote_url: attachment.remote_url.clone(),
+            message: "该图片位于禅道附件接口，需要登录态，当前 CLI 0.4.4 无下载命令；请用 remote_url 在已登录浏览器中查看。应用不会读取凭据、不会伪造图片。".into(),
+        }),
+        _ => Ok(AttachmentRead {
+            attachment: attachment.clone(),
+            size_bytes: attachment.size_bytes,
+            mime: attachment.mime.clone(),
+            data_base64: None,
+            read_state: "external_url".into(),
+            remote_url: attachment.remote_url.clone(),
+            message: "外站图片仅提供链接，不代理下载".into(),
+        }),
+    }
+}
+
+fn get_attachment(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
+    let service = handler.service();
+    let task_id =
+        get_str(args, "task_id").ok_or_else(|| ServiceError::validation("缺少 task_id"))?;
+    let attachment_id = get_str(args, "attachment_id")
+        .ok_or_else(|| ServiceError::validation("缺少 attachment_id"))?;
+    let max_bytes = get_u64(args, "max_bytes");
+    let read = read_attachment(service, &task_id, &attachment_id, max_bytes)?;
+    let structured = json!({
+        "task_id": task_id,
+        "attachment": read.attachment,
+        "read_state": read.read_state,
+        "mime": read.mime,
+        "size_bytes": read.size_bytes,
+        "remote_url": read.remote_url,
+        "message": read.message,
+    });
+    match (read.read_state.as_str(), read.data_base64) {
+        ("inline_base64", Some(data)) => {
+            let mime = read
+                .mime
+                .clone()
+                .unwrap_or_else(|| "application/octet-stream".into());
+            Ok(json!({
+                "content": [
+                    {"type": "image", "data": data, "mimeType": mime},
+                    {"type": "text", "text": read.message}
+                ],
+                "structuredContent": structured,
+                "isError": false
+            }))
+        }
+        ("too_large", _) => Ok(tool_error_with(
+            service,
+            ServiceError::new("ATTACHMENT_TOO_LARGE", read.message.clone()),
+            structured,
+        )),
+        _ => Ok(tool_ok(structured, &read.message)),
+    }
 }
 
 fn list_subtasks(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
@@ -727,21 +963,27 @@ fn create_task(
 ) -> Result<Value, ServiceError> {
     let service = handler.service();
     let title = get_str(args, "title").ok_or_else(|| ServiceError::validation("缺少 title"))?;
+    let description = take_task_description(args)?;
+    let format = description_format_of(args)?;
     let input = CreateTaskInput {
         title,
         project_id: get_str(args, "project_id"),
-        description: get_str(args, "description"),
+        description,
         priority: get_u32(args, "priority").map(|v| v.min(3) as u8),
         parent_id: get_str(args, "parent_id"),
     };
-    let task = service.create_task_checked(
+    let task = service.create_task_with_content_format(
         input,
         get_str(args, "idempotency_key"),
         data_space_id,
         expected_generation,
+        Some(format),
     )?;
     let revision = task.revision;
-    let text = format!("已在本地创建任务「{}」（{}）。", task.title, task.id);
+    let text = format!(
+        "已在本地创建任务「{}」（{}），正文格式 {}。",
+        task.title, task.id, format
+    );
     Ok(tool_ok(json!({"task": task, "revision": revision}), &text))
 }
 
@@ -754,7 +996,23 @@ fn update_task(
     let service = handler.service();
     let task_id =
         get_str(args, "task_id").ok_or_else(|| ServiceError::validation("缺少 task_id"))?;
-    let input = parse_task_update(args);
+    let has_alias = args.get("description_markdown").is_some();
+    let has_description = args.get("description").is_some();
+    if has_alias && has_description {
+        return Err(ServiceError::validation(
+            "description 与 description_markdown 不能同时传入",
+        ));
+    }
+    // 即使没有正文，也先校验 description_format：html 一律拒绝。
+    let format = description_format_of(args)?;
+    let mut input = parse_task_update(args);
+    if has_alias {
+        // 别名与 description 同义；显式 null 表示清空。
+        input.description = Some(get_str(args, "description_markdown"));
+    }
+    if has_alias || has_description {
+        input.content_format = Some(format.to_string());
+    }
     let task = service.update_task_idempotent_checked(
         &task_id,
         input,
@@ -765,6 +1023,39 @@ fn update_task(
     let revision = task.revision;
     let text = format!("已更新任务「{}」，revision {}。", task.title, revision);
     Ok(tool_ok(json!({"task": task, "revision": revision}), &text))
+}
+
+/// 读取 `description` 或兼容别名 `description_markdown`；两者同时传视为冲突。
+fn take_task_description(args: &Value) -> Result<Option<String>, ServiceError> {
+    let has_alias = args.get("description_markdown").is_some();
+    let has_description = args.get("description").is_some();
+    if has_alias && has_description {
+        return Err(ServiceError::validation(
+            "description 与 description_markdown 不能同时传入",
+        ));
+    }
+    if has_alias {
+        Ok(get_str(args, "description_markdown"))
+    } else {
+        Ok(get_str(args, "description"))
+    }
+}
+
+/// 正文格式契约：只接受 markdown（默认）与 plain，明确拒绝 html。
+fn description_format_of(args: &Value) -> Result<&'static str, ServiceError> {
+    let raw = get_str(args, "description_format")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty());
+    match raw.as_deref() {
+        None | Some("markdown") | Some("md") => Ok("markdown"),
+        Some("plain") | Some("text") => Ok("plain"),
+        Some("html") => Err(ServiceError::validation(
+            "不接受 html 正文；请使用 description_format=markdown 或 plain",
+        )),
+        Some(other) => Err(ServiceError::validation(format!(
+            "未知 description_format：{other}（只支持 markdown / plain）"
+        ))),
+    }
 }
 
 fn publish_task(

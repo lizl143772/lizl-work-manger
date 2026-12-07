@@ -62,6 +62,22 @@ pub struct Task {
     /// 已关联的禅道远端身份（列表/详情徽标用）。未关联时为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<crate::models::integration::RemoteLinkInfo>,
+    /// 正文真实格式：html / markdown / plain / unknown（见 services::content）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_format: Option<String>,
+    /// `(content_format, description)` 的 SHA-256 指纹（内部使用，不返回给前端/AI）。
+    #[serde(default, skip_serializing)]
+    pub content_hash: Option<String>,
+    /// 上次从远端同步落地时的正文指纹；用于判断本地是否编辑过。
+    #[serde(default, skip_serializing)]
+    pub last_synced_desc_hash: Option<String>,
+    /// 远端正文已更新但本地也编辑过（不静默覆盖，等待显式采用/保留）。
+    #[serde(default)]
+    pub remote_desc_conflict: bool,
+    /// 后端按 content_format 派生的干净 Markdown（仅 html/unknown 需要转换时填充，
+    /// 与 MCP `wm_get_task` 同源；markdown/plain 直接使用 description）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_markdown: Option<String>,
 }
 
 /// 区分「键没传」与「显式传了 null」：serde 默认会把两者都收成 `None`，
@@ -100,6 +116,10 @@ pub struct TaskUpdateInput {
     /// 个人备注（与远端正文分开；显式 null 表示清空）。
     #[serde(default, deserialize_with = "de_nullable")]
     pub personal_note: Option<Option<String>>,
+    /// 本地写入正文时显式声明格式（markdown / plain）。缺省 markdown；
+    /// 不接受 html（HTML 只能来自远端同步，避免绕过清洗注入）。
+    #[serde(default)]
+    pub content_format: Option<String>,
     /// 乐观并发：传入时必须与当前 revision 一致，否则返回 STALE_REVISION。
     #[serde(default)]
     pub expected_revision: Option<i64>,

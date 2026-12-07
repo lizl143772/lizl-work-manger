@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
-import type { Task, TaskStatus, TaskUpdateInput } from '../types/task';
+import type { Task, TaskStatus, TaskUpdateInput, TaskContentView } from '../types/task';
 import { useTaskStore } from '../stores/taskStore';
 import { useUiStore } from '../stores/uiStore';
 import { useProjectStore } from '../stores/projectStore';
@@ -8,12 +8,13 @@ import { useIntegrationStore } from '../stores/integrationStore';
 import { api } from '../lib/api';
 import { taskDurationText } from '../lib/duration';
 import { remoteSourceLabel } from '../lib/remoteSource';
+import { renderSafeMarkdown, renderSafePlain } from '../lib/contentRender';
 import SubtaskSection from './SubtaskSection.vue';
 import TaskTimeModal from './TaskTimeModal.vue';
 import PublishTaskDialog from './PublishTaskDialog.vue';
 import {
   Circle, PlayCircle, CheckCircle2, X, Calendar, Flag, Trash2, Clock, FolderInput,
-  Link2, CloudUpload, StickyNote, Search, ExternalLink,
+  Link2, CloudUpload, StickyNote, Search, ExternalLink, BookOpen, Pencil, Image as ImageIcon,
 } from 'lucide-vue-next';
 import Vditor from 'vditor';
 import 'vditor/dist/index.css';
@@ -75,9 +76,17 @@ const binding = ref(false);
 
 watch(
   () => task.value?.id,
-  () => {
+  (id, oldId) => {
     noteBuffer.value = task.value?.personal_note ?? '';
+    if (id !== oldId) {
+      showRaw.value = false;
+      conflictDismissed.value = false;
+      contentView.value = null;
+      // 切到「阅读」先看内容；loadContent 会为纯本地空任务自动切到编辑。
+      mode.value = 'read';
+    }
     loadFullTask();
+    loadContent();
   },
   { immediate: true }
 );
@@ -199,6 +208,92 @@ const vditorContainer = ref<HTMLElement | null>(null);
 let vditorInstance: Vditor | null = null;
 const descBuffer = ref('');
 
+// ---------- 统一内容视图：阅读 / 编辑双模式 ----------
+// 同步任务默认「阅读」，避免把远端 HTML 灌进 Vditor IR；本地新建/空正文默认「编辑」。
+const contentView = ref<TaskContentView | null>(null);
+const contentLoading = ref(false);
+const mode = ref<'read' | 'edit'>('read');
+const showRaw = ref(false);
+const conflictDismissed = ref(false);
+
+const readHtml = computed(() => {
+  const view = contentView.value;
+  if (!view) return '';
+  if (view.content_format === 'plain') {
+    return renderSafePlain(view.normalized_markdown);
+  }
+  return renderSafeMarkdown(view.normalized_markdown, false);
+});
+
+/** 禅道站内图片（需登录查看）：渲染为结构化占位卡片，不直接 <img src>。 */
+const zentaoAttachments = computed(() =>
+  (contentView.value?.attachments ?? []).filter((a) => a.source === 'zentao')
+);
+const externalAttachments = computed(() =>
+  (contentView.value?.attachments ?? []).filter((a) => a.source === 'external')
+);
+
+async function loadContent(includeRaw = false) {
+  const id = task.value?.id;
+  if (!id) {
+    contentView.value = null;
+    return;
+  }
+  contentLoading.value = true;
+  try {
+    contentView.value = await api.getTaskContent(id, includeRaw);
+    // 首次加载时决定默认模式：空正文的纯本地任务直接进入编辑。
+    const fmt = contentView.value?.content_format;
+    const hasBody = !!(contentView.value?.normalized_markdown || '').trim();
+    if (!contentView.value || (!hasBody && !task.value?.remote && fmt !== 'html')) {
+      mode.value = 'edit';
+    }
+  } catch {
+    contentView.value = null;
+  } finally {
+    contentLoading.value = false;
+  }
+}
+
+function enterEdit() {
+  mode.value = 'edit';
+}
+
+async function enterRead() {
+  saveDescription();
+  mode.value = 'read';
+  await loadContent();
+}
+
+async function toggleRaw() {
+  if (!contentView.value?.raw_remote_html) {
+    await loadContent(true);
+  }
+  showRaw.value = !showRaw.value;
+}
+
+async function adoptRemote() {
+  const t = task.value;
+  if (!t) return;
+  const ok = await uiStore.confirm(
+    '采用远端正文？',
+    '将用禅道上的最新正文覆盖本地编辑；此操作会清除冲突标记，且不可撤销。'
+  );
+  if (!ok) return;
+  try {
+    await api.adoptRemoteContent(t.id, t.revision);
+    uiStore.showMessage('已采用远端正文', 'success');
+    showRaw.value = false;
+    conflictDismissed.value = false;
+    await taskStore.loadTasks();
+    await loadFullTask();
+    await loadContent();
+    mode.value = 'read';
+  } catch (e: any) {
+    uiStore.showMessage(e.message || '采用远端正文失败', 'error');
+  }
+}
+
 const attachments = computed<string[]>(() => {
   const raw = fullTask.value?.attachments ?? task.value?.attachments;
   if (!raw) return [];
@@ -211,11 +306,12 @@ const attachments = computed<string[]>(() => {
 
 function saveDescription() {
   const t = task.value;
-  if (!t) return;
+  if (!t || mode.value !== 'edit') return;
   const value = descBuffer.value;
   if ((value || null) === (t.description || null)) return;
   taskStore
-    .updateDetails(t.id, { description: value || null })
+    .updateDetails(t.id, { description: value || null, content_format: 'markdown' })
+    .then(() => loadContent())
     .catch((e: any) => uiStore.showMessage(e.message || '保存描述失败', 'error'));
 }
 
@@ -359,10 +455,17 @@ async function createVditor() {
   destroyVditor();
   await nextTick();
   if (!vditorContainer.value) return;
-  descBuffer.value = task.value?.description || '';
+  // 编辑基准始终是 Markdown：HTML 源首次编辑先用后端派生的 normalized_markdown，
+  // 绝不把远端原始 HTML 灌进 Vditor。
+  const view = contentView.value;
+  const source =
+    view && (view.content_format === 'html' || view.content_format === 'unknown')
+      ? view.normalized_markdown
+      : task.value?.description || '';
+  descBuffer.value = source;
   vditorInstance = new Vditor(vditorContainer.value, {
     mode: 'ir',
-    value: descBuffer.value,
+    value: source,
     cache: { enable: false },
     outline: { enable: false, position: 'left' },
     toolbar: ['bold', 'italic', 'strike', '|', 'list', 'ordered-list', 'check', '|', 'quote', 'code', 'link', '|', 'undo', 'redo'],
@@ -383,20 +486,17 @@ async function createVditor() {
   });
 }
 
-// 抽屉里换了另一个任务时，编辑器要跟着重建（否则显示的还是上一个任务的描述）
-watch(
-  () => task.value?.id,
-  (id, oldId) => {
-    if (id && id !== oldId) createVditor();
-  }
-);
+// 阅读/编辑切换：只有编辑态才创建 Vditor，避免把 HTML 灌进编辑器。
+watch(mode, (m) => {
+  if (m === 'edit') nextTick(createVditor);
+  else destroyVditor();
+});
 
 onMounted(async () => {
   window.addEventListener('keydown', onKeydown);
   await integrationStore.loadConfig().catch(() => {});
   await integrationStore.loadOperations().catch(() => {});
   if (!bindSiteId.value) bindSiteId.value = integrationStore.defaultSite?.id || '';
-  await createVditor();
 });
 
 onBeforeUnmount(() => {
@@ -532,7 +632,10 @@ onBeforeUnmount(() => {
                   >
                     {{ sourceLabel }}
                   </span>
-                  <span class="text-[11px] px-1.5 py-0.5 rounded-md bg-indigo-50 border border-indigo-100 text-indigo-600">
+                  <span
+                    class="text-[11px] px-1.5 py-0.5 rounded-md bg-indigo-50 border border-indigo-100 text-indigo-600 max-w-[10rem] truncate inline-block align-middle"
+                    :title="`${task.remote.site_name} #${task.remote.remote_id}`"
+                  >
                     {{ task.remote.site_name }} #{{ task.remote.remote_id }}
                   </span>
                   <span class="text-[11px] text-slate-500">{{ remoteStateLabel }}</span>
@@ -613,17 +716,130 @@ onBeforeUnmount(() => {
               ></textarea>
             </div>
 
-            <!-- 描述 -->
+            <!-- 描述：阅读 / 编辑双模式 -->
             <div>
               <div class="flex items-center gap-2 mb-1.5">
                 <span class="text-[12px] font-medium text-slate-400">描述</span>
-                <span class="text-[11px] text-slate-300">支持 Ctrl+V 粘贴图片</span>
+                <span v-if="mode === 'read'" class="text-[11px] text-slate-300">
+                  {{ contentView?.derived_from_html ? '已由 HTML 归一为 Markdown' : 'Markdown' }}
+                </span>
+                <span v-else class="text-[11px] text-slate-300">支持 Ctrl+V 粘贴图片</span>
+                <div class="flex-1"></div>
+                <button
+                  v-if="mode === 'read'"
+                  @click="enterEdit"
+                  class="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-slate-600 bg-slate-50 hover:bg-slate-100 border border-slate-200"
+                  title="编辑正文（HTML 源会先转为 Markdown）"
+                >
+                  <Pencil class="w-3 h-3" />
+                  <span>编辑</span>
+                </button>
+                <button
+                  v-else
+                  @click="enterRead"
+                  class="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-white bg-indigo-600 hover:bg-indigo-700"
+                >
+                  <BookOpen class="w-3 h-3" />
+                  <span>完成</span>
+                </button>
               </div>
-              <div
-                ref="vditorContainer"
-                class="!border-slate-200 !rounded-lg !shadow-sm !bg-slate-50 min-h-[140px]"
-                @paste="onPaste"
-              ></div>
+
+              <template v-if="mode === 'read'">
+                <div v-if="contentLoading" class="text-[12px] text-slate-400 py-2">加载正文…</div>
+                <div
+                  v-else-if="readHtml"
+                  class="prose prose-sm prose-slate max-w-none safe-content text-[13px]"
+                  v-html="readHtml"
+                ></div>
+                <p v-else class="text-[12px] text-slate-300 py-1">暂无正文</p>
+
+                <!-- 远端正文冲突：绝不静默覆盖本地编辑 -->
+                <div
+                  v-if="contentView?.remote_desc_conflict && !conflictDismissed"
+                  class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-700"
+                >
+                  <div class="font-medium">远端正文有更新，但本地也已编辑，未自动覆盖。</div>
+                  <div class="mt-1.5 flex flex-wrap items-center gap-2">
+                    <button
+                      @click="adoptRemote"
+                      class="px-2 py-1 rounded-md text-[11px] text-white bg-amber-600 hover:bg-amber-700"
+                    >采用远端正文</button>
+                    <button
+                      @click="toggleRaw"
+                      class="px-2 py-1 rounded-md text-[11px] text-amber-700 bg-white border border-amber-200 hover:bg-amber-100"
+                    >查看远端原文</button>
+                    <button
+                      @click="conflictDismissed = true"
+                      class="px-2 py-1 rounded-md text-[11px] text-slate-500 hover:bg-amber-100"
+                    >保留本地</button>
+                  </div>
+                </div>
+
+                <!-- 远端保真原文（默认折叠，纯文本显示，不执行） -->
+                <div v-if="contentView?.raw_available" class="mt-2">
+                  <button
+                    @click="toggleRaw"
+                    class="inline-flex items-center gap-1 text-[11px] text-indigo-600 hover:text-indigo-700"
+                  >
+                    <ExternalLink class="w-3 h-3" />
+                    <span>{{ showRaw ? '收起远端原文' : '查看远端原文（HTML）' }}</span>
+                  </button>
+                  <pre
+                    v-if="showRaw && contentView?.raw_remote_html"
+                    class="mt-1 max-h-60 overflow-auto rounded-lg bg-slate-50 border border-slate-100 p-2 text-[11px] text-slate-600 whitespace-pre-wrap break-all"
+                  >{{ contentView.raw_remote_html }}</pre>
+                </div>
+
+                <!-- 禅道站内图片：结构化占位卡片，不直接加载裂图 -->
+                <div v-if="zentaoAttachments.length" class="mt-3 space-y-1.5">
+                  <div class="text-[11px] text-slate-400">禅道图片附件（{{ zentaoAttachments.length }}）</div>
+                  <div
+                    v-for="att in zentaoAttachments"
+                    :key="att.id"
+                    class="flex items-center gap-2 rounded-lg border border-slate-100 bg-slate-50/70 px-2.5 py-2"
+                  >
+                    <ImageIcon class="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
+                    <div class="min-w-0 flex-1">
+                      <div class="text-[12px] text-slate-700 truncate">
+                        {{ att.filename || ('附件 #' + (att.file_id || att.id)) }}
+                      </div>
+                      <div class="text-[10px] text-slate-400">
+                        fileID {{ att.file_id || '未知' }} · 需登录禅道查看
+                      </div>
+                    </div>
+                    <button
+                      v-if="att.remote_url"
+                      @click="openRemote(att.remote_url)"
+                      class="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-indigo-600 bg-white border border-indigo-100 hover:bg-indigo-50 flex-shrink-0"
+                      title="在系统浏览器中打开（需已登录禅道）"
+                    >
+                      <ExternalLink class="w-3 h-3" />
+                      <span>在浏览器打开查看</span>
+                    </button>
+                  </div>
+                </div>
+
+                <!-- 外站图片：只给安全链接 -->
+                <div v-if="externalAttachments.length" class="mt-2 flex flex-wrap gap-1.5">
+                  <button
+                    v-for="att in externalAttachments"
+                    :key="att.id"
+                    @click="openRemote(att.remote_url)"
+                    class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-slate-500 bg-slate-50 border border-slate-200 hover:bg-slate-100"
+                  >
+                    <ExternalLink class="w-3 h-3" />
+                    <span>外站图片</span>
+                  </button>
+                </div>
+              </template>
+
+              <template v-else>
+                <div
+                  ref="vditorContainer"
+                  class="!border-slate-200 !rounded-lg !shadow-sm !bg-slate-50 min-h-[140px]"
+                  @paste="onPaste"
+                ></div>
+              </template>
             </div>
 
             <!-- 附件 -->

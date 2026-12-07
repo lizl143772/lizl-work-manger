@@ -9,7 +9,8 @@
 主要功能（详见 `README.md` 与截图 `docs/screenshot.png`）：
 
 - 任务管理：待办聚合列表、状态页签（全部/未开始/进行中）、优先级循环切换（无/低/中/高）、右键菜单、Vditor 所见即所得 Markdown 笔记、Ctrl+V 粘贴图片附件、时间规划与自动耗时计算、删除后 5 秒内可撤销
-- **任务详情抽屉**：点击任务卡片从**右侧**滑出抽屉（540px，带遮罩，Esc / 点遮罩关闭），内含标题、状态、优先级、项目、时间、描述编辑（Vditor）与子任务管理
+- **任务详情抽屉**：点击任务卡片从**右侧**滑出抽屉（540px，带遮罩，Esc / 点遮罩关闭），内含标题、状态、优先级、项目、时间、描述（**阅读/编辑双模式**：阅读态渲染安全 HTML 与禅道图片占位卡片；编辑态 Vditor 只编辑 Markdown）与子任务管理
+- **统一内容模型**：同步任务正文显式声明 `html/markdown/plain/unknown`，后端派生干净 Markdown；前端用 DOMPurify 清洗后渲染，禅道站内图片显示为占位徽标/卡片（需登录查看），不再裂图或泄漏裸 HTML；页面与 AI（MCP）看到同一份正文口径
 - **子任务**：抽屉内可直接快捷添加子任务（回车确认、可连续录入），子任务独立记录开始/完成时间与耗时；**子任务全部完成不会自动改主任务状态**，需手动修改，只作提示
 - 多视图：任务列表、**日历视图**（按天聚合创建/完成活跃度）、**回收站**（软删除任务管理，支持按保留期自动清理）、**统计视图**、**设置视图**、**密码管理**、已完成列表
 - 密码管理：独立的「密码」视图，把账号密码当备忘录记录（名称 / 账号 / 密码 / 分类 / 备注 / 地址），支持关键字搜索、分类筛选、密码显示隐藏与一键复制；**密码在本机以明文保存在 SQLite 里**
@@ -20,7 +21,7 @@
 
 | 层 | 技术 |
 |---|---|
-| 前端 | Vue 3（`<script setup lang="ts">` SFC）+ TypeScript + Vite + Pinia + Tailwind CSS 4 + Vditor + marked + lucide-vue-next |
+| 前端 | Vue 3（`<script setup lang="ts">` SFC）+ TypeScript + Vite + Pinia + Tailwind CSS 4 + Vditor + marked + DOMPurify + lucide-vue-next |
 | 桌面端 | Tauri 2（含 `tauri-plugin-shell`、`tauri-plugin-dialog`） |
 | 后端 | Rust（独立 crate `todo-core`，2021 edition；含同步/发布领域服务与禅道 CLI 适配器） |
 | 应用 MCP | `wm-mcp`（JSON-RPC / Streamable HTTP / 工具）+ `work-manager-mcp`（stdio 桥，不打开数据库） |
@@ -44,7 +45,8 @@
 │       │                    # IntegrationSettings, McpSettings（HelloWorld.vue 为脚手架遗留）
 │       ├── stores/          # Pinia：taskStore.ts, projectStore.ts, uiStore.ts, settingsStore.ts,
 │       │                    # passwordStore.ts, subtaskStore.ts, integrationStore.ts
-│       ├── lib/             # api.ts（Tauri invoke 封装）、window.ts（置顶/小窗模式）、duration.ts（耗时格式化）
+│       ├── lib/             # api.ts（Tauri invoke 封装）、window.ts（置顶/小窗模式）、duration.ts（耗时格式化）、
+│       │                    # contentRender.ts（安全 Markdown 渲染 + DOMPurify + 禅道图片占位）
 │       └── types/           # task.ts（与 Rust models/task.rs 对应）、password.ts、integration.ts
 │                            # + 日期范围/排序等前端常量
 ├── crates/todo-core/        # Rust 核心库（无 Tauri 依赖，可独立实例化 Database）
@@ -53,11 +55,12 @@
 │       ├── error.rs         # TodoError：DatabaseError/ValidationError/NotFound/Conflict/StaleRevision
 │       ├── models/          # task.rs, project.rs, password.rs, integration.rs（站点/同步/发布 DTO）
 │       ├── integrations/    # ZenTaoAdapter 端口 + CliZenTaoAdapter（固定 argv）+ fake 适配器
-│       ├── services/        # WorkManagerService：数据空间快照、同步、发布、游标
+│       ├── services/        # WorkManagerService：数据空间快照、同步、发布、游标、统一内容模型
+│       │                    # （services/content.rs：正文格式/指纹、HTML→Markdown、禅道图片解析）
 │       └── storage/
 │           ├── db.rs        # Database 结构体，封装任务/项目/密码 SQL
 │           ├── integration.rs # 集成表：站点/范围/远端链接/快照/作业/outbox/操作
-│           └── schema.rs    # 版本化迁移（schema_migrations 表，当前 version 13）
+│           └── schema.rs    # 版本化迁移（schema_migrations 表，当前 version 14）
 ├── crates/wm-mcp/           # 应用 MCP：协议、工具定义、loopback HTTP（Bearer/Host/Origin）
 ├── crates/work-manager-mcp/ # stdio 桥：读取 mcp.json 转发到 loopback，不打开 SQLite
 ├── src-tauri/               # Tauri 壳（package name: "lizl-work-manager"）
@@ -112,7 +115,12 @@ cargo build
   - 用户选择的路径持久化在应用配置目录的 `db_path.txt`（`src-tauri/src/config.rs` 管理），启动时读取；配置指向的文件已不存在时回落到默认位置，并在设置页提示。
   - 默认位置：开发（`debug_assertions`）为 `../data/tasks.dev.db`（相对 src-tauri 工作目录，即仓库根 `data/tasks.dev.db`）；发布为 `app_data_dir()/data/tasks.db`。
   - 切换是**运行期生效**的：`set_db_path` 先试开新库（打不开就报错、当前连接不动），成功后再写配置并替换 `AppState.db` 里的连接；前端拿到结果要整体重拉一遍数据。
-- **数据库迁移**：`storage/schema.rs` 用 `schema_migrations` 表做线性版本迁移（当前到 **version 13**：v2 attachments、v3 time_spent、v4 完成时间索引、v5 回收站索引、v6 started_at、v7 历史数据回填、v8 password_entries 表、v9 tasks.parent_id 子任务、v10 禅道集成表 + tasks.revision/personal_note + data_space_meta、v11 站点时区 + unknown 解除审计字段 + sync_jobs 快照/警告、v12 重核轮转/诊断字段、v13 remote_links.origin 来源标识，历史值 NULL 展示为 unknown，仅按 succeeded 发布 outbox 回填可证实的 published）。新增 schema 变更时追加一个 `if version < N { ... }` 块，不要修改已有块。
+- **数据库迁移**：`storage/schema.rs` 用 `schema_migrations` 表做线性版本迁移（当前到 **version 14**：v2 attachments、v3 time_spent、v4 完成时间索引、v5 回收站索引、v6 started_at、v7 历史数据回填、v8 password_entries 表、v9 tasks.parent_id 子任务、v10 禅道集成表 + tasks.revision/personal_note + data_space_meta、v11 站点时区 + unknown 解除审计字段 + sync_jobs 快照/警告、v12 重核轮转/诊断字段、v13 remote_links.origin 来源标识、v14 tasks.content_format/raw_remote_html/content_hash/last_synced_desc_hash/remote_desc_conflict 统一内容模型）。v13 历史值 NULL 展示为 unknown，仅按 succeeded 发布 outbox 回填可证实的 published；v14 存量 `content_format` 由 `Database::backfill_content_metadata`（Rust，迁移后、可重复运行）按「无链接=markdown / 与快照 desc 完全一致=html / 否则 unknown」安全回填，**绝不一刀切 html**。新增 schema 变更时追加一个 `if version < N { ... }` 块，不要修改已有块。
+- **统一内容模型（v14）**：`description` 是唯一的「当前编辑基准」；`content_format` 显式声明其真实格式（`html`/`markdown`/`plain`/`unknown`），`raw_remote_html` 保存远端保真 HTML，`content_hash` 是 `(content_format, description)` 的 SHA-256，`last_synced_desc_hash` 记录上次从远端落地时的指纹，`remote_desc_conflict` 标记「远端正文变化但本地也编辑过」。派生视图（`normalized_markdown`）严格按需从 `(content_format, description, site_id, base_url)` 计算，**不回写 `description`**；如做缓存必须以 `(content_hash, converter_version)` 校验失效（当前 `CONVERTER_VERSION=1`，MVP 不落缓存）。
+  - 同步写入口径：新导入写 `html` + raw + 双指纹；远端 desc 未变完全不动本地正文；远端变化且本地未编辑才采用；远端变化且本地已编辑只更新 raw 并置冲突，绝不静默覆盖。本地保存（页面/MCP）显式写 `markdown`（或 `plain`）并重算指纹；**本地写拒绝 `html`**。
+  - HTML 解析使用 `dom_query`（html5ever）+ `sha2`，必须覆盖真实探测到的三种禅道图片形态（`{N.ext}`+alt、外包 `<a>`、已展开 `src`），统一改写为 `![附件 #N](zentao-file://<site_id>/N.ext)`；解析不出 fileID 的站内图保留明确占位，外站图保留标准 Markdown 并标记 `external`，**绝不静默删图、不用正则硬拼 HTML**。
+  - 发布方向：`prepare_publish` 在预览阶段把本地 `markdown`/`plain` 正文转换为基础安全 HTML 后写入 `normalized_payload` 并给出 warning，预览看到的就是实际发给禅道 `--desc` 的内容；预览/幂等/权限链路不变。
+
 - **子任务（`tasks.parent_id`）**：子任务**复用 `tasks` 表**，靠自关联的 `parent_id` 区分（`ON DELETE CASCADE`），因此状态机、开始/完成时间与耗时口径全部与主任务同一套逻辑，不存在第二份实现。只允许一层嵌套（子任务不能再有子任务）。项目继承父任务；换项目时子任务跟着走。
   - **状态不联动**：子任务全部完成**不会**自动把主任务标记完成，只在卡片上给提示，由用户手动改主任务状态。
   - **不参与全局聚合**：任务列表、侧栏计数、日历、统计都只统计顶层任务（`parent_id IS NULL`），子任务是主任务的展开明细。
@@ -137,6 +145,8 @@ cargo build
 - 回收站列表查询不取 `attachments` 列（base64 图片可能几百 KB），见 `db.rs` 的 `TASK_COLUMNS_WITHOUT_ATTACHMENTS`；`list_deleted_tasks` 的 `page_size` 传 0 表示不分页全量返回（前端回收站即如此调用）。
 - **密码相关命令**（`commands/password_cmd.rs`）：`list_passwords`（`PasswordQuery`：keyword / category / 分页）、`create_password`、`update_password`（参数名 `passwordId`）、`delete_password`、`list_password_categories`。`PasswordQuery.category` 传空串表示「只看未分类」；前端用 `types/password.ts` 的 `UNCATEGORIZED` 哨兵值表示未分类，发给后端前换成空串。密码条目的列清单统一用 `db.rs` 的 `PASSWORD_COLUMNS` 常量，新增字段只改该常量并对齐 `map_password` 的索引。
 - **应用/数据库相关命令**（`commands/app_cmd.rs`）：`get_app_info`（返回当前库路径、默认位置、版本、schema 版本、启动提示）、`set_db_path`（参数 `path`，切库并立即生效）、`reset_db_path`（切回默认位置）。前端选文件用 `@tauri-apps/plugin-dialog` 的 `open()`（需要在 `capabilities/default.json` 里开 `dialog:default`）。
+- **统一内容命令**（`commands/task_cmd.rs`）：`get_task_content(taskId, includeRaw?)` 返回 `todo_core::ContentView`（干净 Markdown、content 元数据、结构化附件数组，默认不含 base64），与 MCP `wm_get_task` 同源；`adopt_remote_content(taskId, expectedRevision?)` 在用户显式确认后采用远端保真正文并清除冲突标记。前端正文渲染必须走 `apps/desktop/src/lib/contentRender.ts`（marked + DOMPurify 清洗 + `zentao-file://` 占位徽标），**禁止任何远端 HTML 未清洗直接进 `v-html`**。
+- **MCP 内容契约**：`wm_get_task` 默认返回 `normalized_markdown`（不再是原始 HTML）与 `content` 元数据、`attachments` 元数据；`include_raw=true` 才分页返回 `raw_remote_html`；`wm_get_attachment` 按需读取附件（本地图片返回 MCP image content，默认 2 MiB / 硬上限 5 MiB，超限结构化报错；禅道图片返回 `read_state=auth_required` 与只读链接，不伪造、不下载、不 OCR）；`resources/read` 支持 `wm://tasks/<task_id>/attachments/<id>`。`wm_create_task`/`wm_update_task` 的 `description_format` 只接受 `markdown`/`plain`，拒绝 `html`，`description_markdown` 为兼容别名且不得与 `description` 同时传。
 
 ## 代码风格
 
@@ -148,9 +158,9 @@ cargo build
 
 ## 测试
 
-- Rust 侧已有测试：`crates/todo-core/src/storage/db.rs` 末尾的 `#[cfg(test)]` 模块（`cargo test -p todo-core` 运行，`Database` 可独立于 Tauri 实例化），覆盖状态机耗时口径、列顺序契约、关键字过滤、null 清空语义，子任务的项目继承/独立计时、状态不联动、聚合排除、级联删除与恢复、禁止二级嵌套，以及密码条目的 CRUD 往返、搜索范围、分类聚合与字段规范化等。改动存储层逻辑时应同步更新/补充这里的测试。
+- Rust 侧已有测试：`crates/todo-core/src/storage/db.rs` 末尾的 `#[cfg(test)]` 模块（`cargo test -p todo-core` 运行，`Database` 可独立于 Tauri 实例化），覆盖状态机耗时口径、列顺序契约、关键字过滤、null 清空语义，子任务的项目继承/独立计时、状态不联动、聚合排除、级联删除与恢复、禁止二级嵌套，密码条目的 CRUD 往返、搜索范围、分类聚合与字段规范化，以及 v14 内容模型（v12/v13→v14 真实迁移与安全回填、同步冲突不覆盖本地编辑、本地写入声明格式与重算指纹）。`crates/todo-core/src/services/content.rs` 的测试覆盖三种真实禅道图片形态、`onload=`/脚本清理、HTML→Markdown 质量、图片与后文不粘连、外站图片、格式指纹与 Markdown→HTML 发布转换。改动存储层/内容层逻辑时应同步更新/补充这里的测试。
 - 集成/同步/发布定向测试：`cargo test -p todo-core --test integration_flow`（临时库 + fake 适配器），覆盖分页去重、失败页不推进水位、重复页终止、状态/时间保留、取消不混为完成、改指派/他人关闭取消/移出执行仍按 ID 更新、时区归一化/历史过滤/非法时间警告、切库在途隔离、重复发布与 unknown 不重发、unknown 人工解除/幂等/操作链/重启持久、本地删除/永久清理不复活、克隆库检测、generation 绑定。禁止使用 dev 默认库或用户数据。
-- MCP 协议测试：`cargo test -p wm-mcp`（握手、tools/list、分项权限、只读拒写 isError、空间绑定/generation、正文分段、HTTP token/Host/Origin/Protocol-Version），`cargo test -p work-manager-mcp`（真实 HTTP 服务 + 真实 stdio 桥二进制的端到端协议、服务未启动时 APP_UNAVAILABLE、多实例歧义/显式选择/超时可配置）。
+- MCP 协议测试：`cargo test -p wm-mcp`（握手、tools/list、分项权限、只读拒写 isError、空间绑定/generation、正文分段、HTTP token/Host/Origin/Protocol-Version，以及 `wm_get_task` 干净 Markdown/content/attachments、`include_raw` 分页、`wm_get_attachment` 本地图片与禅道 auth_required、`description_format` 拒 html、列表不夹带正文/base64），`cargo test -p work-manager-mcp`（真实 HTTP 服务 + 真实 stdio 桥二进制的端到端协议、服务未启动时 APP_UNAVAILABLE、多实例歧义/显式选择/超时可配置）。
 - 前端尚未配置测试框架，不要擅自引入；无 CI 配置。
 - 验证改动的主要方式：`cargo check --workspace` + `cargo test --workspace`（Rust）+ `pnpm --dir apps/desktop build`（前端类型检查与构建）+ `pnpm tauri dev` 手动验证。页面点击验收由用户判断。
 

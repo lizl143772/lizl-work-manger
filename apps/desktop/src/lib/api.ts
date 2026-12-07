@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { Task, Project, TaskPage, TaskCountsSummary, CreateTaskInput, TaskQuery, CreateProjectInput, UpdateProjectInput, TaskStatus, TaskUpdateInput, DailyActivity, TaskStats, AppInfo } from '../types/task';
+import type { Task, Project, TaskPage, TaskCountsSummary, CreateTaskInput, TaskQuery, CreateProjectInput, UpdateProjectInput, TaskStatus, TaskUpdateInput, DailyActivity, TaskStats, AppInfo, TaskContentView } from '../types/task';
 import type { PasswordEntry, PasswordPage, PasswordCategory, CreatePasswordInput, UpdatePasswordInput, PasswordQuery } from '../types/password';
 import type {
   BindRemoteTaskInput, BindRemoteTaskResult, CliProbe, ExecutionInfo, IntegrationConfig,
@@ -16,6 +16,12 @@ export const api = {
     invoke<Task[]>('list_subtasks', { parentId: parentId ?? null }),
   /** 任务全量详情（含正文与附件；列表只返回摘要） */
   getTask: (taskId: string) => invoke<Task>('get_task', { taskId }),
+  /** 统一内容视图：干净 Markdown + 结构化附件元数据（与 MCP 同源） */
+  getTaskContent: (taskId: string, includeRaw = false) =>
+    invoke<TaskContentView>('get_task_content', { taskId, includeRaw }),
+  /** 采用远端保真正文（仅在用户显式确认后） */
+  adoptRemoteContent: (taskId: string, expectedRevision?: number) =>
+    invoke<Task>('adopt_remote_content', { taskId, expectedRevision }),
   createTask: (input: CreateTaskInput) => invoke<Task>('create_task', { input }),
   updateTaskStatus: (taskId: string, status: TaskStatus) => invoke<Task>('update_task_status', { taskId, status }),
   updateTaskPriority: (taskId: string, priority: number) => invoke<Task>('update_task_priority', { taskId, priority }),

@@ -303,6 +303,8 @@ pub fn run() {
             commands::task_cmd::list_tasks,
             commands::task_cmd::list_subtasks,
             commands::task_cmd::get_task,
+            commands::task_cmd::get_task_content,
+            commands::task_cmd::adopt_remote_content,
             commands::task_cmd::create_task,
             commands::task_cmd::update_task_status,
             commands::task_cmd::update_task_priority,

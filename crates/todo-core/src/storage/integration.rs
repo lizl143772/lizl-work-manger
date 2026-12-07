@@ -874,11 +874,17 @@ impl Database {
         } else {
             None
         };
+        // 同步导入：description 即远端 HTML 原文；同时保留 raw_remote_html 与指纹，
+        // 供后续判断“远端是否变化 / 本地是否编辑过”。
+        let content_hash =
+            crate::services::content::compute_content_hash("html", remote.description.as_deref());
         self.conn.execute(
             "INSERT INTO tasks
              (id, project_id, parent_id, title, description, status, priority, due_date, completed_at,
-              started_at, deleted_at, attachments, time_spent, sort_order, created_at, updated_at, revision, personal_note)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, NULL, ?7, ?8, NULL, NULL, ?9, 0, ?10, ?10, 1, NULL)",
+              started_at, deleted_at, attachments, time_spent, sort_order, created_at, updated_at, revision, personal_note,
+              content_format, raw_remote_html, content_hash, last_synced_desc_hash, remote_desc_conflict)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, NULL, ?7, ?8, NULL, NULL, ?9, 0, ?10, ?10, 1, NULL,
+                     'html', ?4, ?11, ?11, 0)",
             params![
                 id,
                 project_id,
@@ -889,7 +895,8 @@ impl Database {
                 completed_at,
                 started_at,
                 time_spent,
-                now
+                now,
+                content_hash
             ],
         )?;
         Ok(id)
@@ -921,18 +928,80 @@ impl Database {
                 t.chars().take(500).collect::<String>()
             }
         };
+
+        // 正文三态（P-B2）：远端未变不动本地；远端变化且本地未编辑才采用远端；
+        // 远端变化且本地已编辑则保留本地，仅更新 raw_remote_html 并标记冲突。
+        let remote_hash =
+            crate::services::content::compute_content_hash("html", remote.description.as_deref());
+        let previous_raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT raw_remote_html FROM tasks WHERE id = ?1",
+                params![task.id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let remote_changed = match task.last_synced_desc_hash.as_deref() {
+            Some(last) => last != remote_hash,
+            None => previous_raw.as_deref() != remote.description.as_deref(),
+        };
+        let local_edited = task.content_format.as_deref() != Some("html")
+            || match (&task.content_hash, &task.last_synced_desc_hash) {
+                (Some(current), Some(synced)) => current != synced,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+
+        let adopt = remote_changed && !local_edited;
+        let conflict = remote_changed && local_edited && remote.description.is_some();
+        let description = if adopt {
+            remote.description.clone()
+        } else {
+            task.description.clone()
+        };
+        let content_format = if adopt {
+            Some("html".to_string())
+        } else {
+            task.content_format.clone()
+        };
+        let content_hash = if adopt {
+            Some(remote_hash.clone())
+        } else {
+            task.content_hash.clone()
+        };
+        let conflict_flag = if adopt {
+            0
+        } else if conflict {
+            1
+        } else {
+            if task.remote_desc_conflict {
+                1
+            } else {
+                0
+            }
+        };
+
         self.conn.execute(
             "UPDATE tasks SET title = ?1, description = ?2, status = ?3, priority = ?4,
-                    started_at = ?5, completed_at = ?6, time_spent = ?7, updated_at = ?8, revision = revision + 1
-             WHERE id = ?9",
+                    started_at = ?5, completed_at = ?6, time_spent = ?7,
+                    raw_remote_html = ?8, content_format = ?9, content_hash = ?10,
+                    last_synced_desc_hash = ?11, remote_desc_conflict = ?12,
+                    updated_at = ?13, revision = revision + 1
+             WHERE id = ?14",
             params![
                 title,
-                remote.description.as_deref(),
+                description,
                 status.to_string(),
                 project_priority(remote.priority),
                 started_at,
                 completed_at,
                 time_spent,
+                remote.description.as_deref(),
+                content_format,
+                content_hash,
+                remote_hash,
+                conflict_flag,
                 now,
                 task.id
             ],

@@ -8,6 +8,7 @@
 //! - 切库会替换整个 `DataSpace` 并递增 generation；在途请求提交结果前必须
 //!   复核 generation，不匹配就拒绝写入当前库。
 
+pub mod content;
 pub mod publish;
 pub mod sync;
 
@@ -959,6 +960,28 @@ impl WorkManagerService {
         Ok(task)
     }
 
+    /// 统一内容视图：页面详情与 MCP `wm_get_task` 共用同一份派生实现。
+    /// `include_raw=true` 时才返回远端保真 HTML；默认只给干净 Markdown 与附件元数据。
+    pub fn get_task_content(
+        &self,
+        id: &str,
+        include_raw: bool,
+    ) -> ServiceResult<content::ContentView> {
+        let source = self.with_db(|db| db.load_content_source(id))?;
+        Ok(content::derive_view(&source, include_raw))
+    }
+
+    /// 显式采用远端保真正文（清除冲突标记）。同步路径绝不自动调用。
+    pub fn adopt_remote_content(
+        &self,
+        id: &str,
+        expected_revision: Option<i64>,
+    ) -> ServiceResult<Task> {
+        let task = self.with_db(|db| db.adopt_remote_description(id, expected_revision))?;
+        self.notify_changed("task-description-adopt");
+        Ok(task)
+    }
+
     pub fn list_subtasks(
         &self,
         parent_id: Option<&str>,
@@ -1006,6 +1029,41 @@ impl WorkManagerService {
         data_space_id: Option<&str>,
         expected_generation: Option<u64>,
     ) -> ServiceResult<Task> {
+        self.create_task_with_binding_format(
+            input,
+            idempotency_key,
+            data_space_id,
+            expected_generation,
+            None,
+        )
+    }
+
+    /// 同 `create_task_with_binding`，但显式声明本地正文格式（markdown / plain）。
+    pub fn create_task_with_content_format(
+        &self,
+        input: crate::models::task::CreateTaskInput,
+        idempotency_key: Option<String>,
+        data_space_id: Option<&str>,
+        expected_generation: Option<u64>,
+        content_format: Option<&str>,
+    ) -> ServiceResult<Task> {
+        self.create_task_with_binding_format(
+            input,
+            idempotency_key,
+            data_space_id,
+            expected_generation,
+            content_format,
+        )
+    }
+
+    fn create_task_with_binding_format(
+        &self,
+        input: crate::models::task::CreateTaskInput,
+        idempotency_key: Option<String>,
+        data_space_id: Option<&str>,
+        expected_generation: Option<u64>,
+        content_format: Option<&str>,
+    ) -> ServiceResult<Task> {
         let guard = self.state.lock().unwrap();
         Self::check_binding_locked(&guard, data_space_id, expected_generation)?;
         let snap = guard.snapshot();
@@ -1017,9 +1075,14 @@ impl WorkManagerService {
             }
         }
         let task = if let Some(key) = idempotency_key.as_deref().filter(|k| !k.trim().is_empty()) {
-            let payload_hash = crate::storage::integration::publish_payload_hash(
-                &serde_json::to_value(&input).unwrap_or_default(),
-            );
+            let mut payload = serde_json::to_value(&input).unwrap_or_default();
+            if let (Some(obj), Some(format)) = (payload.as_object_mut(), content_format) {
+                obj.insert(
+                    "content_format".into(),
+                    serde_json::Value::String(format.to_string()),
+                );
+            }
+            let payload_hash = crate::storage::integration::publish_payload_hash(&payload);
             if let Some((_scope, hash, entity_id)) =
                 guard.db.lookup_idempotency(&snap.space_id, key)?
             {
@@ -1030,7 +1093,7 @@ impl WorkManagerService {
                     "idempotency_key 已用于不同的创建内容",
                 ));
             }
-            let task = guard.db.create_task(input)?;
+            let task = guard.db.create_task_with_format(input, content_format)?;
             guard.db.insert_idempotency(
                 &snap.space_id,
                 key,
@@ -1040,7 +1103,7 @@ impl WorkManagerService {
             )?;
             task
         } else {
-            guard.db.create_task(input)?
+            guard.db.create_task_with_format(input, content_format)?
         };
         drop(guard);
         self.notify_changed("task-create");
