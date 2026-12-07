@@ -7,6 +7,7 @@ import { useProjectStore } from '../stores/projectStore';
 import { useIntegrationStore } from '../stores/integrationStore';
 import { api } from '../lib/api';
 import { taskDurationText } from '../lib/duration';
+import { remoteSourceLabel } from '../lib/remoteSource';
 import SubtaskSection from './SubtaskSection.vue';
 import TaskTimeModal from './TaskTimeModal.vue';
 import PublishTaskDialog from './PublishTaskDialog.vue';
@@ -158,6 +159,11 @@ const remoteStateLabel = computed(() => {
     default: return task.value?.remote?.raw_status || '状态未知';
   }
 });
+
+/** 来源标签（禅道同步/禅道关联/本地发布/手动绑定），与列表卡片一致 */
+const sourceLabel = computed(() =>
+  task.value?.remote ? remoteSourceLabel(task.value.remote) : ''
+);
 
 // ---------- 标题 ----------
 
@@ -520,6 +526,12 @@ onBeforeUnmount(() => {
                 <span class="text-[12px] font-medium text-slate-600">禅道</span>
                 <div class="flex-1"></div>
                 <template v-if="task.remote">
+                  <span
+                    class="text-[11px] px-1.5 py-0.5 rounded-md bg-indigo-600 text-white font-medium"
+                    :title="`来源：${sourceLabel}（${task.remote.site_name} #${task.remote.remote_id}）`"
+                  >
+                    {{ sourceLabel }}
+                  </span>
                   <span class="text-[11px] px-1.5 py-0.5 rounded-md bg-indigo-50 border border-indigo-100 text-indigo-600">
                     {{ task.remote.site_name }} #{{ task.remote.remote_id }}
                   </span>

@@ -104,6 +104,8 @@ pub(crate) struct RemoteLinkRow {
     pub availability: String,
     pub web_url: Option<String>,
     pub last_synced_at: Option<String>,
+    /// 关联建立方式（imported/published/bound）；v13 前的历史链接为 None。
+    pub origin: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -638,7 +640,8 @@ impl Database {
             .conn
             .query_row(
                 "SELECT rl.id, rl.local_task_id, rl.site_id, rl.object_type, rl.remote_id,
-                        rl.raw_status, rl.remote_state, rl.availability, rl.web_url, rs.last_seen_at
+                        rl.raw_status, rl.remote_state, rl.availability, rl.web_url, rs.last_seen_at,
+                        rl.origin
                  FROM remote_links rl
                  LEFT JOIN remote_snapshots rs ON rs.link_id = rl.id
                  WHERE rl.site_id = ?1 AND rl.object_type = ?2 AND rl.remote_id = ?3",
@@ -655,6 +658,7 @@ impl Database {
                         availability: row.get(7)?,
                         web_url: row.get(8)?,
                         last_synced_at: row.get(9)?,
+                        origin: row.get(10)?,
                     })
                 },
             )
@@ -666,7 +670,8 @@ impl Database {
             .conn
             .query_row(
                 "SELECT rl.id, rl.local_task_id, rl.site_id, rl.object_type, rl.remote_id,
-                        rl.raw_status, rl.remote_state, rl.availability, rl.web_url, rs.last_seen_at
+                        rl.raw_status, rl.remote_state, rl.availability, rl.web_url, rs.last_seen_at,
+                        rl.origin
                  FROM remote_links rl
                  LEFT JOIN remote_snapshots rs ON rs.link_id = rl.id
                  WHERE rl.local_task_id = ?1 ORDER BY rl.updated_at DESC LIMIT 1",
@@ -683,6 +688,7 @@ impl Database {
                         availability: row.get(7)?,
                         web_url: row.get(8)?,
                         last_synced_at: row.get(9)?,
+                        origin: row.get(10)?,
                     })
                 },
             )
@@ -690,6 +696,7 @@ impl Database {
     }
 
     /// 给一批任务附上远端链接摘要（列表/详情徽标）。单条 SQL，避免 N+1。
+    /// provider/origin 是真实关联值：来源标识不依赖站点显示名或任务标题。
     pub fn attach_remote_info(&self, tasks: &mut [Task]) {
         if tasks.is_empty() {
             return;
@@ -700,8 +707,8 @@ impl Database {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT rl.local_task_id, rl.site_id, s.name, rl.object_type, rl.remote_id,
-                    rl.raw_status, rl.remote_state, rl.availability, rl.web_url, rs.last_seen_at
+            "SELECT rl.local_task_id, rl.site_id, s.name, s.provider, rl.object_type, rl.remote_id,
+                    rl.origin, rl.raw_status, rl.remote_state, rl.availability, rl.web_url, rs.last_seen_at
              FROM remote_links rl
              JOIN integration_sites s ON s.id = rl.site_id
              LEFT JOIN remote_snapshots rs ON rs.link_id = rl.id
@@ -719,15 +726,19 @@ impl Database {
                 RemoteLinkInfo {
                     site_id: row.get(1)?,
                     site_name: row.get(2)?,
-                    object_type: row.get(3)?,
-                    remote_id: row.get(4)?,
-                    raw_status: row.get(5)?,
-                    remote_state: row
+                    provider: row.get(3)?,
+                    object_type: row.get(4)?,
+                    remote_id: row.get(5)?,
+                    origin: row
                         .get::<_, Option<String>>(6)?
                         .unwrap_or_else(|| "unknown".into()),
-                    availability: row.get(7)?,
-                    web_url: row.get(8)?,
-                    last_synced_at: row.get(9)?,
+                    raw_status: row.get(7)?,
+                    remote_state: row
+                        .get::<_, Option<String>>(8)?
+                        .unwrap_or_else(|| "unknown".into()),
+                    availability: row.get(9)?,
+                    web_url: row.get(10)?,
+                    last_synced_at: row.get(11)?,
                 },
             ))
         });
@@ -963,8 +974,8 @@ impl Database {
                 };
                 self.conn.execute(
                     "INSERT INTO remote_links
-                     (id, local_task_id, site_id, object_type, remote_id, raw_status, remote_state, availability, web_url, ignored_at, created_at, updated_at)
-                     VALUES (?1, NULL, ?2, 'task', ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?8)",
+                     (id, local_task_id, site_id, object_type, remote_id, raw_status, remote_state, availability, web_url, ignored_at, origin, created_at, updated_at)
+                     VALUES (?1, NULL, ?2, 'task', ?3, ?4, ?5, ?6, ?7, NULL, 'imported', ?8, ?8)",
                     params![
                         id,
                         site.id,
@@ -1164,11 +1175,14 @@ impl Database {
     }
 
     /// 把已有本地任务绑定到远端（不创建远端任务）。
+    /// `origin` 记录本次关联的建立方式：publish 路径传 "published"，
+    /// 手动绑定路径传 "bound"；导入路径不经过这里。
     pub(crate) fn bind_task_to_remote(
         &self,
         task_id: &str,
         site: &SiteConfig,
         remote: &RemoteTaskData,
+        origin: &str,
     ) -> Result<String> {
         let state = remote.derive_state();
         let now = now_rfc3339();
@@ -1188,11 +1202,29 @@ impl Database {
                         )));
                     }
                 }
+                // 只有真正重建关联（原来未关联/曾被解除忽略）才写入本次的 origin；
+                // 对已挂在同一任务上的活跃/不可访问链接重复绑定是刷新，不是重建，
+                // 不能把「同步导入」等既有来源改写成「手动绑定」。
+                let origin_value = if row.local_task_id.as_deref() == Some(task_id)
+                    && row.availability != "ignored"
+                {
+                    row.origin
+                } else {
+                    Some(origin.to_string())
+                };
                 self.conn.execute(
                     "UPDATE remote_links SET local_task_id = ?1, raw_status = ?2, remote_state = ?3,
                             availability = 'active', web_url = ?4, last_rechecked_at = ?5,
-                            last_error = NULL, updated_at = ?5 WHERE id = ?6",
-                    params![task_id, remote.status, state.as_str(), web_url, now, row.id],
+                            last_error = NULL, origin = ?6, updated_at = ?5 WHERE id = ?7",
+                    params![
+                        task_id,
+                        remote.status,
+                        state.as_str(),
+                        web_url,
+                        now,
+                        origin_value,
+                        row.id
+                    ],
                 )?;
                 row.id
             }
@@ -1200,8 +1232,8 @@ impl Database {
                 let id = Uuid::new_v4().to_string();
                 self.conn.execute(
                     "INSERT INTO remote_links
-                     (id, local_task_id, site_id, object_type, remote_id, raw_status, remote_state, availability, web_url, ignored_at, last_rechecked_at, last_error, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, 'task', ?4, ?5, ?6, 'active', ?7, NULL, ?8, NULL, ?8, ?8)",
+                     (id, local_task_id, site_id, object_type, remote_id, raw_status, remote_state, availability, web_url, ignored_at, last_rechecked_at, last_error, origin, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'task', ?4, ?5, ?6, 'active', ?7, NULL, ?8, NULL, ?9, ?8, ?8)",
                     params![
                         id,
                         task_id,
@@ -1210,7 +1242,8 @@ impl Database {
                         remote.status,
                         state.as_str(),
                         web_url,
-                        now
+                        now,
+                        origin
                     ],
                 )?;
                 id

@@ -1449,6 +1449,7 @@ fn clone_rejection_is_read_only_before_migration_and_recovery() {
             ALTER TABLE sync_jobs DROP COLUMN recheck_pending;
             ALTER TABLE remote_links DROP COLUMN last_rechecked_at;
             ALTER TABLE remote_links DROP COLUMN last_error;
+            ALTER TABLE remote_links DROP COLUMN origin;
             DELETE FROM schema_migrations WHERE version >= 11;
             ",
         )
@@ -2113,6 +2114,183 @@ fn recheck_permission_or_not_found_is_partial_and_marks_link_inaccessible() {
     let task = service.get_task_full(&task_id).unwrap();
     assert_eq!(task.status, todo_core::TaskStatus::Completed);
     assert_eq!(task.remote.as_ref().unwrap().availability, "active");
+
+    cleanup(&db);
+}
+
+/// item110 来源标识：origin 必须反映关联的真实建立方式，本地任务不误标，
+/// 且不可访问时来源仍然保留（来源与同步可用性分开）。
+#[test]
+fn source_origin_reflects_import_publish_and_bind() {
+    // 1) 同步导入 → origin = imported。
+    let mut importing = remote_task("5", "wait");
+    importing.execution_id = Some(1);
+    let adapter = FakeAdapter::new(vec![FakePage {
+        items: vec![importing.clone()],
+        total: Some(1),
+        has_more: false,
+    }]);
+    adapter.insert_remote_task(importing.clone());
+    let (service, adapter, db) = service_with(adapter, "origin");
+    let site_id = configure_site(&service);
+    let outcome = run_sync_for(&service, &site_id);
+    assert_eq!(outcome.state, "succeeded");
+
+    let imported = all_tasks(&service)
+        .into_iter()
+        .find(|t| t.remote.as_ref().map(|r| r.remote_id.as_str()) == Some("5"))
+        .expect("导入任务应存在");
+    let remote = imported.remote.as_ref().expect("导入任务应带来源");
+    assert_eq!(remote.provider, "zentao");
+    assert_eq!(remote.origin, "imported");
+    assert_eq!(remote.site_id, site_id);
+    assert!(remote.web_url.is_some());
+    assert_eq!(
+        imported.title.contains("禅道"),
+        false,
+        "来源判定不依赖标题内容"
+    );
+
+    // 2) 本地普通任务不误标：没有 remote_links 就没有来源。
+    let local = service
+        .create_task(
+            todo_core::CreateTaskInput {
+                title: "纯本地任务，标题里故意带禅道两个字".into(),
+                project_id: None,
+                description: None,
+                priority: None,
+                parent_id: None,
+            },
+            None,
+        )
+        .unwrap();
+    let loaded = service.get_task_full(&local.id).unwrap();
+    assert!(
+        loaded.remote.is_none(),
+        "本地任务即使标题包含“禅道”也不能有来源标识"
+    );
+
+    // 3) 本地任务发布 → origin = published。
+    let preview = service
+        .prepare_publish(PreparePublishInput {
+            task_id: local.id.clone(),
+            site_id: site_id.clone(),
+            execution_id: 1,
+            fields: PublishFields {
+                task_type: Some("devel".into()),
+                assigned_to: Some("alice".into()),
+                ..Default::default()
+            },
+            expected_revision: Some(loaded.revision),
+        })
+        .unwrap();
+    let published = service
+        .publish_task(PublishInput {
+            expected_generation: None,
+            preview_id: preview.preview_id,
+            preview_hash: preview.preview_hash,
+            idempotency_key: "origin-publish-key".into(),
+            data_space_id: None,
+        })
+        .unwrap();
+    assert_eq!(published.status, "succeeded");
+    let after_publish = service.get_task_full(&local.id).unwrap();
+    assert_eq!(
+        after_publish.remote.as_ref().unwrap().origin,
+        "published",
+        "发布建立的关联必须标为 published"
+    );
+
+    // 4) 手动绑定新远端对象 → origin = bound。
+    let mut bound_remote = remote_task("77", "doing");
+    bound_remote.execution_id = Some(1);
+    adapter.insert_remote_task(bound_remote);
+    let binder = service
+        .create_task(
+            todo_core::CreateTaskInput {
+                title: "手动绑定用任务".into(),
+                project_id: None,
+                description: None,
+                priority: None,
+                parent_id: None,
+            },
+            None,
+        )
+        .unwrap();
+    service
+        .bind_remote_task(BindRemoteTaskInput {
+            task_id: binder.id.clone(),
+            site_id: site_id.clone(),
+            remote_id: "77".into(),
+            expected_revision: Some(binder.revision),
+            operation_id: None,
+            data_space_id: None,
+            expected_generation: None,
+        })
+        .unwrap();
+    let after_bind = service.get_task_full(&binder.id).unwrap();
+    assert_eq!(after_bind.remote.as_ref().unwrap().origin, "bound");
+
+    // 5) 对已同步导入的活跃关联重复绑定是刷新，不是重建：
+    //    不能把 imported 改写成 bound。
+    service
+        .bind_remote_task(BindRemoteTaskInput {
+            task_id: imported.id.clone(),
+            site_id: site_id.clone(),
+            remote_id: "5".into(),
+            expected_revision: None,
+            operation_id: None,
+            data_space_id: None,
+            expected_generation: None,
+        })
+        .unwrap();
+    let reloaded = service.get_task_full(&imported.id).unwrap();
+    assert_eq!(
+        reloaded.remote.as_ref().unwrap().origin,
+        "imported",
+        "重复绑定同一活跃关联不得改写既有来源"
+    );
+
+    cleanup(&db);
+}
+
+/// item110：远端不可访问（离线/权限失败）时来源标签不消失，
+/// 来源与同步可用性是两个独立字段。
+#[test]
+fn source_label_survives_inaccessible_remote() {
+    let mut doing = remote_task("9", "doing");
+    doing.execution_id = Some(1);
+    let adapter = FakeAdapter::new(vec![FakePage {
+        items: vec![doing.clone()],
+        total: Some(1),
+        has_more: false,
+    }]);
+    let (service, adapter, db) = service_with(adapter, "origin-inaccessible");
+    let site_id = configure_site(&service);
+    let outcome = run_sync_for(&service, &site_id);
+    assert_eq!(outcome.state, "succeeded");
+
+    // 第二轮：页面清空 + GET 重核失败 → 链接 inaccessible，但导入来源保留。
+    adapter.set_pages(vec![FakePage {
+        items: vec![],
+        total: Some(0),
+        has_more: false,
+    }]);
+    adapter.set_get_task_error(Some(AdapterError {
+        code: "REMOTE_ERROR".into(),
+        message: "403 Forbidden".into(),
+        retryable: false,
+        ambiguous: false,
+    }));
+    let outcome = run_sync_for(&service, &site_id);
+    assert_eq!(outcome.state, "partial");
+
+    let task = &all_tasks(&service)[0];
+    let remote = task.remote.as_ref().expect("不可访问时来源仍应返回");
+    assert_eq!(remote.origin, "imported");
+    assert_eq!(remote.provider, "zentao");
+    assert_eq!(remote.availability, "inaccessible");
+    assert_eq!(all_tasks(&service).len(), 1, "不得删除本地任务");
 
     cleanup(&db);
 }

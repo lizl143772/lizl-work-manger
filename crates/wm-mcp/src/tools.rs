@@ -57,7 +57,7 @@ pub fn tool_definitions(permissions: &todo_core::McpPermissions) -> Value {
         read_tool(
             "wm_list_tasks",
             "列出任务",
-            "分页列出本地任务摘要（默认不含正文与附件）。可按项目、状态、关键字、时间、站点与远端状态筛选。",
+            "分页列出本地任务摘要（默认不含正文与附件）。可按项目、状态、关键字、时间、站点与远端状态筛选。每条任务的 remote 字段是结构化来源（provider/origin/remote_id/web_url/availability/last_synced_at），判断禅道来源请读 remote.origin（imported=同步导入/published=本地发布/bound=手动绑定/unknown=历史关联）与 remote.provider，不要从标题或正文猜测。",
             json!({"type":"object","properties":{
                 "data_space_id":{"type":"string"},
                 "project_id":{"type":"string"},
@@ -77,7 +77,7 @@ pub fn tool_definitions(permissions: &todo_core::McpPermissions) -> Value {
         read_tool(
             "wm_get_task",
             "读取任务",
-            "读取单个任务；include_description=false 时不返回正文。返回 revision、来源与远端关联。",
+            "读取单个任务；include_description=false 时不返回正文。返回 revision 与结构化来源 remote（provider/origin/remote_id/web_url/availability/last_synced_at）：origin 表示关联建立方式（imported=禅道同步导入/published=本地发布/bound=手动绑定/unknown=历史关联不可证），来源标签与界面显示一致；不要依据标题/正文推断来源。",
             json!({"type":"object","properties":{
                 "data_space_id":{"type":"string"},
                 "task_id":{"type":"string"},
@@ -594,11 +594,32 @@ fn get_task(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
         }
     }
 
+    let origin_label = match task.remote.as_ref().map(|r| r.origin.as_str()) {
+        Some("imported") => "禅道同步（同步导入）",
+        Some("published") => "禅道关联（本地发布）",
+        Some("bound") => "禅道关联（手动绑定）",
+        Some(_) => "禅道关联（历史关联，方向不可证）",
+        None => "本地任务，无远端关联",
+    };
+    let remote_summary = task.remote.as_ref().map(|r| {
+        format!(
+            "站点 {} #{}，远端状态 {}，可用性 {}",
+            r.site_name,
+            r.remote_id,
+            r.raw_status.as_deref().unwrap_or("未知"),
+            r.availability
+        )
+    });
     let text = format!(
-        "任务「{}」，状态 {}，revision {}{}。",
+        "任务「{}」，状态 {}，revision {}；来源：{}{}{}。",
         task.title,
         task.status.to_string(),
         revision,
+        origin_label,
+        remote_summary
+            .as_ref()
+            .map(|s| format!("（{}）", s))
+            .unwrap_or_default(),
         if description_meta.is_null() {
             String::new()
         } else {

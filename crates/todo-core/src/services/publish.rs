@@ -467,7 +467,7 @@ pub(crate) fn publish_task_impl(
                             false,
                             None,
                         )?;
-                        db.bind_task_to_remote(&task.id, &site, &remote)?;
+                        db.bind_task_to_remote(&task.id, &site, &remote, "published")?;
                         Ok(())
                     })?;
                     service.notify_changed("publish");
@@ -586,7 +586,7 @@ pub(crate) fn bind_remote_task_impl(
             }
         }
 
-        db.bind_task_to_remote(&task.id, &site, &remote)?;
+        db.bind_task_to_remote(&task.id, &site, &remote, "bound")?;
 
         if let Some(operation_id) = input.operation_id.as_deref() {
             if let Some(op) = db.get_outbox(operation_id)? {

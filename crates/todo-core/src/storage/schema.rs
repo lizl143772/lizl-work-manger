@@ -465,5 +465,33 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    if version < 13 {
+        // item110 来源标识：
+        // - remote_links 记录关联建立方式（imported 同步导入 / published 本地发布 /
+        //   bound 手动绑定）；历史链接无法证实方向，保持 NULL（展示为 unknown），
+        //   不把已关联任务猜成导入。
+        // - 仅回填可证实的事实：succeeded 的发布 outbox（站点 + 远端编号 + 本地任务
+        //   三者一致）证明该链接由发布建立。
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "
+            ALTER TABLE remote_links ADD COLUMN origin TEXT;
+
+            UPDATE remote_links SET origin = 'published'
+            WHERE origin IS NULL AND local_task_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1 FROM publish_outbox po
+                WHERE po.state = 'succeeded'
+                  AND po.site_id = remote_links.site_id
+                  AND po.remote_id = remote_links.remote_id
+                  AND po.task_id = remote_links.local_task_id
+              );
+
+            INSERT INTO schema_migrations (version) VALUES (13);
+            ",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

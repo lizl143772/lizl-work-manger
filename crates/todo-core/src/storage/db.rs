@@ -2195,8 +2195,8 @@ mod tests {
 
         assert_eq!(
             db.schema_version().expect("schema version"),
-            12,
-            "schema 版本应升到 12（r3 追加重核轮转/诊断字段）"
+            13,
+            "schema 版本应升到 13（v12 重核轮转/诊断字段，v13 来源 origin）"
         );
 
         let columns: i64 = db
@@ -2245,6 +2245,15 @@ mod tests {
             )
             .expect("recheck column");
         assert_eq!(recheck_col, 1, "v12 应追加公平轮转字段");
+        let origin_col: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('remote_links') WHERE name = 'origin'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("origin column");
+        assert_eq!(origin_col, 1, "v13 应追加来源 origin 列");
 
         let count: u64 = db
             .conn
@@ -2486,6 +2495,183 @@ mod tests {
 
         let sub_after = db.get_task(&sub.id).expect("get subtask");
         assert_eq!(sub_after.project_id, other.id, "子任务应跟着主任务换项目");
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    // ---------- 来源标识（item110） ----------
+
+    use crate::models::integration::{IntegrationSiteInput, RemoteTaskData};
+    use crate::storage::integration::ImportOutcome;
+    use serde_json::json;
+
+    fn origin_site(db: &Database) -> crate::models::integration::SiteConfig {
+        db.create_site(&IntegrationSiteInput {
+            name: "测试站点".into(),
+            base_url: "http://z.local".into(),
+            profile_ref: Some("default".into()),
+            account: Some("alice".into()),
+            display_name: None,
+            timezone: None,
+            execution_ids: vec![1],
+            history_days: Some(90),
+            interval_minutes: Some(5),
+            enabled: Some(true),
+        })
+        .expect("create site")
+    }
+
+    fn origin_remote(id: &str, status: &str) -> RemoteTaskData {
+        RemoteTaskData {
+            id: id.into(),
+            title: format!("远端 {}", id),
+            description: None,
+            status: status.into(),
+            closed_reason: None,
+            assigned_to: Some("alice".into()),
+            opened_by: Some("alice".into()),
+            finished_by: None,
+            closed_by: None,
+            canceled_by: None,
+            execution_id: Some(1),
+            project_id: Some(1),
+            story_id: None,
+            module_id: None,
+            task_type: None,
+            priority: Some(2),
+            estimate: None,
+            consumed: None,
+            left: None,
+            est_started: None,
+            deadline: None,
+            real_started: None,
+            finished_date: None,
+            closed_date: None,
+            canceled_date: None,
+            last_edited_date: None,
+            opened_date: None,
+            web_url: Some(format!("http://z.local/task-{}.html", id)),
+            raw: json!({"id": id, "status": status}),
+        }
+    }
+
+    /// 同步导入的来源 DTO：provider/origin/编号/链接齐全；本地任务不误标；
+    /// 历史链接（origin 为 NULL）显示 unknown，但 provider 仍可证实。
+    #[test]
+    fn remote_source_fields_cover_import_local_and_history() {
+        let (db, path) = temp_db("origin_fields");
+        let site = origin_site(&db);
+        assert_eq!(site.provider, "zentao", "站点 provider 是来源的证据");
+
+        // 本地任务：没有 remote_links 就没有来源，标题带“禅道”也不行。
+        let local = add_task(&db, "本地任务（标题含禅道）");
+        let loaded = db.get_task(&local.id).expect("get local");
+        assert!(loaded.remote.is_none(), "本地任务不得误标来源");
+
+        // 同步导入：origin = imported，provider 取站点配置。
+        let mut warnings = Vec::new();
+        let outcome = db
+            .apply_remote_task(&site, &origin_remote("91", "doing"), &mut warnings)
+            .expect("apply remote");
+        let imported_id = match outcome {
+            ImportOutcome::Created(id) => id,
+            other => panic!("新远端对象应创建本地任务，实际 {:?}", other),
+        };
+        let imported = db.get_task(&imported_id).expect("get imported");
+        let remote = imported.remote.as_ref().expect("导入任务应有来源");
+        assert_eq!(remote.provider, "zentao");
+        assert_eq!(remote.origin, "imported");
+        assert_eq!(remote.remote_id, "91");
+        assert_eq!(remote.site_name, "测试站点");
+        assert!(remote.web_url.is_some());
+
+        // 历史（v13 之前）链接 origin 为 NULL：显示 unknown，不编造导入事实；
+        // provider 与编号/链接照常返回，徽标不消失。
+        db.conn
+            .execute("UPDATE remote_links SET origin = NULL", params![])
+            .expect("clear origin");
+        let historical = db.get_task(&imported_id).expect("get historical");
+        let remote = historical.remote.as_ref().expect("历史关联仍应有来源");
+        assert_eq!(remote.origin, "unknown");
+        assert_eq!(remote.provider, "zentao");
+        assert_eq!(remote.remote_id, "91");
+
+        // 来源与可用性分开：inaccessible 只改 availability，不改 origin/provider。
+        db.conn
+            .execute(
+                "UPDATE remote_links SET origin = 'imported', availability = 'inaccessible'",
+                params![],
+            )
+            .expect("mark inaccessible");
+        let offline = db.get_task(&imported_id).expect("get offline");
+        let remote = offline.remote.as_ref().expect("离线时来源仍应返回");
+        assert_eq!(remote.origin, "imported");
+        assert_eq!(remote.availability, "inaccessible");
+
+        drop(db);
+        cleanup(&path);
+    }
+
+    /// schema v13：可证实的发布历史回填 published；不可证实的保持 unknown。
+    #[test]
+    fn migration_backfills_only_provable_publish_origins() {
+        let (db, path) = temp_db("origin_backfill");
+        let site = origin_site(&db);
+
+        // 一条由 succeeded 发布 outbox 证明的链接 → 回填 published。
+        let mut warnings = Vec::new();
+        let imported = match db
+            .apply_remote_task(&site, &origin_remote("7", "wait"), &mut warnings)
+            .expect("apply remote")
+        {
+            ImportOutcome::Created(id) => id,
+            other => panic!("应创建本地任务，实际 {:?}", other),
+        };
+        db.conn
+            .execute("UPDATE remote_links SET origin = NULL", params![])
+            .expect("clear origin");
+        db.conn
+            .execute(
+                "INSERT INTO publish_outbox
+                 (operation_id, space_id, task_id, site_id, scope_id, idempotency_key, payload_hash, payload_json, expected_revision, state, attempts, remote_id, remote_web_url, last_error, created_at, updated_at)
+                 VALUES ('op-1', 'space', ?1, ?2, NULL, 'k1', 'h1', '{}', 1, 'succeeded', 1, '7', NULL, NULL, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                params![imported, site.id],
+            )
+            .expect("insert outbox");
+
+        // 一条无任何证明的链接 → 保持 NULL（unknown）。
+        let unproven = match db
+            .apply_remote_task(&site, &origin_remote("8", "wait"), &mut warnings)
+            .expect("apply remote 2")
+        {
+            ImportOutcome::Created(id) => id,
+            other => panic!("应创建本地任务，实际 {:?}", other),
+        };
+        db.conn
+            .execute("UPDATE remote_links SET origin = NULL", params![])
+            .expect("clear origin again");
+
+        // 手动执行与 v13 相同的回填语句（新库已到 v13，这里只验证语义）。
+        db.conn
+            .execute(
+                "UPDATE remote_links SET origin = 'published'
+                 WHERE origin IS NULL AND local_task_id IS NOT NULL
+                   AND EXISTS (
+                     SELECT 1 FROM publish_outbox po
+                     WHERE po.state = 'succeeded'
+                       AND po.site_id = remote_links.site_id
+                       AND po.remote_id = remote_links.remote_id
+                       AND po.task_id = remote_links.local_task_id
+                   )",
+                params![],
+            )
+            .expect("backfill");
+
+        let proven = db.get_task(&imported).expect("get proven").remote.unwrap();
+        assert_eq!(proven.origin, "published", "succeeded outbox 可证明发布来源");
+        let unknown = db.get_task(&unproven).expect("get unknown").remote.unwrap();
+        assert_eq!(unknown.origin, "unknown", "无证明的关联不得猜成导入或发布");
 
         drop(db);
         cleanup(&path);

@@ -7,6 +7,7 @@ import { useUiStore } from '../stores/uiStore';
 import { useProjectStore } from '../stores/projectStore';
 import { Circle, CheckCircle2, PlayCircle, Trash2, Flag, X, Clock, Calendar, Check, ChevronRight, ListChecks, Link2 } from 'lucide-vue-next';
 import { taskDurationText } from '../lib/duration';
+import { remoteSourceLabel } from '../lib/remoteSource';
 import { marked } from 'marked';
 
 const props = defineProps<{ task: Task }>();
@@ -130,6 +131,12 @@ const remoteStateLabel = computed(() => {
     default: return props.task.remote?.raw_status || '状态未知';
   }
 });
+
+/** 来源标签（禅道同步/禅道关联/本地发布/手动绑定），取真实关联元数据，
+ *  与远端可达性分开：远端不可访问时来源标签依然显示 */
+const sourceLabel = computed(() =>
+  props.task.remote ? remoteSourceLabel(props.task.remote) : ''
+);
 
 const changePriority = () => {
   const next = (props.task.priority + 1) % 4;
@@ -265,9 +272,11 @@ const deleteFromMenu = () => {
             <span
               v-if="task.remote"
               class="flex items-center space-x-1 px-1.5 py-0.5 rounded-md bg-indigo-50 border border-indigo-100 text-indigo-600"
-              :title="`禅道来源：${task.remote.site_name} #${task.remote.remote_id}（原始状态 ${task.remote.raw_status || '未知'}）`"
+              :title="`来源：${sourceLabel}（${task.remote.site_name} #${task.remote.remote_id}，原始状态 ${task.remote.raw_status || '未知'}）`"
             >
               <Link2 class="w-3 h-3" />
+              <span class="font-medium">{{ sourceLabel }}</span>
+              <span class="text-indigo-400">·</span>
               <span class="truncate max-w-[9rem]">{{ task.remote.site_name }} #{{ task.remote.remote_id }}</span>
               <span class="text-indigo-400">·</span>
               <span>{{ remoteStateLabel }}</span>

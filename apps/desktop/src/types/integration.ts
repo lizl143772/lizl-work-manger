@@ -3,8 +3,12 @@
 export interface RemoteLinkInfo {
   site_id: string;
   site_name: string;
+  /** 站点配置的提供方（如 "zentao"）；证明禅道来源，与站点显示名无关 */
+  provider: string;
   object_type: string;
   remote_id: string;
+  /** 关联建立方式：imported=同步导入 / published=本地发布 / bound=手动绑定 / unknown=历史关联（不可证） */
+  origin: 'imported' | 'published' | 'bound' | 'unknown';
   raw_status: string | null;
   /** todo / in_progress / paused / completed / cancelled / closed_done / closed_cancel / unknown */
   remote_state: string;

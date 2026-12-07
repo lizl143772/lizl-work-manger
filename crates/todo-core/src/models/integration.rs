@@ -149,13 +149,19 @@ pub struct SyncStatus {
     pub site: Option<SiteConfig>,
 }
 
-/// 远端任务在本地任务上的投影（列表/详情徽标）。
+/// 远端任务在本地任务上的投影（列表/详情徽标）。页面 UI 与应用 MCP 共用，
+/// 来源字段取真实关联值，不能靠标题或正文推断。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RemoteLinkInfo {
     pub site_id: String,
     pub site_name: String,
+    /// 站点配置的提供方（如 "zentao"）；证明“禅道来源”，与站点显示名无关。
+    pub provider: String,
     pub object_type: String,
     pub remote_id: String,
+    /// 关联建立方式：imported（同步导入）/ published（本地发布）/
+    /// bound（手动绑定）/ unknown（v13 之前的历史链接，无法证实，不编造）。
+    pub origin: String,
     pub raw_status: Option<String>,
     /// todo / in_progress / paused / completed / cancelled / closed_done / closed_cancel / unknown
     pub remote_state: String,

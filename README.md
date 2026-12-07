@@ -146,6 +146,7 @@ zentao profile            # 可查看/切换已保存账号
 - 远端列表里消失不代表删除；本地删除只影响本地，**不会删除禅道任务**；已软删除/永久清理的任务不会被下一轮同步复活。
 - 统一完成口径：统计、日历、任务计数与「已完成」列表都会排除已映射且远端状态为 `cancelled` / `closed_cancel` / `unknown` 的任务；纯本地完成与远端 `done` 正常计入。取消任务的本地记录与原始完成时间仍保留在详情中，便于审计，但不再进入默认聚合。
 - 个人备注与远端正文分开保存，同步不会覆盖个人备注。
+- **来源标识**：任务卡片与详情抽屉显示中文来源标签——同步导入显示「禅道同步」、本地发布显示「禅道关联·本地发布」、手动绑定显示「禅道关联·手动绑定」；v13 之前的历史关联无法证实方向，统一显示「禅道关联」，不编造导入事实。来源取自 `remote_links` 的真实关联值（provider + origin），不从标题或正文推断；与同步可用性分开表达，远端不可访问（`inaccessible`）时来源标签依然显示。仅由 `succeeded` 发布记录证明的历史链接在迁移时回填为「本地发布」。
 
 ### 4. 发布本地任务到禅道
 
@@ -174,6 +175,7 @@ zentao profile            # 可查看/切换已保存账号
 - **写权限按用途分开、默认全关**：本地任务写、同步执行、禅道发布/绑定、解除未知操作四项独立开关；旧版 `allow_write` 只迁移为「本地任务写」，不会隐式打开远端写。拒绝时返回工具 `isError` + 结构化 `FORBIDDEN`，服务端每次调用都校验。
 - **写工具必须携带空间绑定**：`data_space_id` + `expected_generation`（先调用 `wm_app_info` 获取）。缺省直接拒绝；切库后（包括切回同一 space_id 的新 generation）旧请求被拒绝，不能静默写当前库。读请求可省略绑定，但返回当前身份。
 - 工具：`wm_app_info`、`wm_list_projects`、`wm_list_tasks`、`wm_get_task`、`wm_list_subtasks`、`wm_get_zentao_context`、`wm_prepare_publish`、`wm_publish_task`、`wm_bind_remote_task`、`wm_sync_now`、`wm_resolve_unknown_operation`、`wm_get_operation`、`wm_create_task`、`wm_update_task`。
+- **结构化来源**：`wm_list_tasks` / `wm_get_task` 每条任务带 `remote` 对象（`provider` / `origin` / `remote_id` / `web_url` / `availability` / `last_synced_at` 等），`origin` 取值 `imported`（同步导入）/ `published`（本地发布）/ `bound`（手动绑定）/ `unknown`（历史关联不可证），与界面标签一致；AI 判断来源应读这些字段，不要从标题或正文猜测。`wm_get_task` 的文本摘要也会写明来源。列表默认不含正文与附件，来源字段不受影响，权限约束不变。
 - `wm_get_task` 正文默认最多返回 8000 字符，可用 `max_description_chars` / `description_offset` 分段读取，返回值带 `description_has_more` 与 `next_description_offset`。
 - 不暴露密码、任意 SQL、shell、任意路径工具；写操作全部走与页面相同的 Rust 领域服务。
 - 应用未启动时桥返回清晰的 `APP_UNAVAILABLE`；不会隐式启动应用窗口。stdio 读超时可配置（默认 300 秒，`WM_MCP_TIMEOUT_SECS` 或设置页），超时会提示“服务端可能仍在运行，请用 wm_get_operation / 同步中心查询，不要重复发布”。

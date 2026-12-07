@@ -57,7 +57,7 @@
 │       └── storage/
 │           ├── db.rs        # Database 结构体，封装任务/项目/密码 SQL
 │           ├── integration.rs # 集成表：站点/范围/远端链接/快照/作业/outbox/操作
-│           └── schema.rs    # 版本化迁移（schema_migrations 表，当前 version 12）
+│           └── schema.rs    # 版本化迁移（schema_migrations 表，当前 version 13）
 ├── crates/wm-mcp/           # 应用 MCP：协议、工具定义、loopback HTTP（Bearer/Host/Origin）
 ├── crates/work-manager-mcp/ # stdio 桥：读取 mcp.json 转发到 loopback，不打开 SQLite
 ├── src-tauri/               # Tauri 壳（package name: "lizl-work-manager"）
@@ -112,7 +112,7 @@ cargo build
   - 用户选择的路径持久化在应用配置目录的 `db_path.txt`（`src-tauri/src/config.rs` 管理），启动时读取；配置指向的文件已不存在时回落到默认位置，并在设置页提示。
   - 默认位置：开发（`debug_assertions`）为 `../data/tasks.dev.db`（相对 src-tauri 工作目录，即仓库根 `data/tasks.dev.db`）；发布为 `app_data_dir()/data/tasks.db`。
   - 切换是**运行期生效**的：`set_db_path` 先试开新库（打不开就报错、当前连接不动），成功后再写配置并替换 `AppState.db` 里的连接；前端拿到结果要整体重拉一遍数据。
-- **数据库迁移**：`storage/schema.rs` 用 `schema_migrations` 表做线性版本迁移（当前到 **version 12**：v2 attachments、v3 time_spent、v4 完成时间索引、v5 回收站索引、v6 started_at、v7 历史数据回填、v8 password_entries 表、v9 tasks.parent_id 子任务、v10 禅道集成表 + tasks.revision/personal_note + data_space_meta、v11 站点时区 + unknown 解除审计字段 + sync_jobs 快照/警告、v12 重核轮转/诊断字段）。新增 schema 变更时追加一个 `if version < N { ... }` 块，不要修改已有块。
+- **数据库迁移**：`storage/schema.rs` 用 `schema_migrations` 表做线性版本迁移（当前到 **version 13**：v2 attachments、v3 time_spent、v4 完成时间索引、v5 回收站索引、v6 started_at、v7 历史数据回填、v8 password_entries 表、v9 tasks.parent_id 子任务、v10 禅道集成表 + tasks.revision/personal_note + data_space_meta、v11 站点时区 + unknown 解除审计字段 + sync_jobs 快照/警告、v12 重核轮转/诊断字段、v13 remote_links.origin 来源标识，历史值 NULL 展示为 unknown，仅按 succeeded 发布 outbox 回填可证实的 published）。新增 schema 变更时追加一个 `if version < N { ... }` 块，不要修改已有块。
 - **子任务（`tasks.parent_id`）**：子任务**复用 `tasks` 表**，靠自关联的 `parent_id` 区分（`ON DELETE CASCADE`），因此状态机、开始/完成时间与耗时口径全部与主任务同一套逻辑，不存在第二份实现。只允许一层嵌套（子任务不能再有子任务）。项目继承父任务；换项目时子任务跟着走。
   - **状态不联动**：子任务全部完成**不会**自动把主任务标记完成，只在卡片上给提示，由用户手动改主任务状态。
   - **不参与全局聚合**：任务列表、侧栏计数、日历、统计都只统计顶层任务（`parent_id IS NULL`），子任务是主任务的展开明细。
