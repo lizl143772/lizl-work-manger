@@ -21,7 +21,7 @@
 | 层 | 技术 |
 |---|---|
 | 前端 | Vue 3（`<script setup lang="ts">` SFC）+ TypeScript + Vite + Pinia + Tailwind CSS 4 + Vditor + marked + lucide-vue-next |
-| 桌面端 | Tauri 2（含 `tauri-plugin-shell`） |
+| 桌面端 | Tauri 2（含 `tauri-plugin-shell`、`tauri-plugin-dialog`） |
 | 后端 | Rust（独立 crate `todo-core`，2021 edition） |
 | 数据库 | SQLite（rusqlite 0.31 bundled，WAL 模式，外键开启，busy_timeout 5000ms） |
 | 包管理 | pnpm（pnpm-workspace，`apps/*`）+ Cargo workspace（`crates/todo-core`、`src-tauri`） |
@@ -53,11 +53,13 @@
 │           ├── db.rs        # Database 结构体，封装所有 SQL 操作
 │           └── schema.rs    # 版本化迁移（schema_migrations 表，当前 version 8）
 ├── src-tauri/               # Tauri 壳（package name: "lizl-work-manager"）
-│   ├── src/lib.rs           # run()：初始化 Database、注册命令；AppState { db: Mutex<Database>, db_path }
+│   ├── src/lib.rs           # run()：初始化 Database、注册命令；AppState { db: Mutex<Database>,
+│   │                        # db_path: Mutex<PathBuf>, startup_notice: Mutex<Option<String>> }
+│   ├── src/config.rs        # 数据库位置配置：读写 app_config_dir/db_path.txt
 │   ├── src/commands/        # task_cmd.rs, project_cmd.rs, app_cmd.rs, password_cmd.rs（#[tauri::command] 薄封装）
-│   ├── capabilities/default.json  # 主窗口权限（窗口控制、shell 等）
+│   ├── capabilities/default.json  # 主窗口权限（窗口控制、shell、dialog 等）
 │   └── tauri.conf.json      # 无边框窗口（decorations: false），1000x700（最小 800x600），
-│                            # identifier com.lizl.workmanager
+│                            # identifier com.lizl.workmanager；打包只出 NSIS 安装包
 ├── data/                    # SQLite 数据文件（tasks.db 生产 / tasks.dev.db 开发，git 忽略）
 └── docs/screenshot.png
 ```
@@ -74,7 +76,7 @@ pnpm tauri dev          # 或 pnpm dev
 # 仅前端构建（先跑 vue-tsc -b 类型检查，再 vite build）
 pnpm --dir apps/desktop build
 
-# 打包发布
+# 打包发布（只出 NSIS 安装包，产物在 src-tauri/target/release/bundle/nsis/）
 pnpm tauri build
 
 # Rust 侧检查
@@ -90,10 +92,11 @@ cargo build
 ## 运行时架构
 
 - **进程模型**：Tauri 2 单进程模型 —— WebView 渲染前端，Rust 侧通过 `invoke` 命令处理业务。
-- **状态管理**：`AppState { db: Mutex<Database>, db_path: PathBuf }` 通过 `app.manage()` 注入，所有命令用 `state.db.lock().unwrap()` 串行访问 SQLite（单连接 + Mutex，不是连接池）。
-- **数据库路径**：
-  - 开发（`debug_assertions`）：`../data/tasks.dev.db`（相对 src-tauri 工作目录，即仓库根 `data/tasks.dev.db`）
-  - 发布：`app_data_dir()/data/tasks.db`
+- **状态管理**：`AppState { db: Mutex<Database>, db_path: Mutex<PathBuf>, startup_notice: Mutex<Option<String>> }` 通过 `app.manage()` 注入，所有命令用 `state.db.lock().unwrap()` 串行访问 SQLite（单连接 + Mutex，不是连接池）。
+- **数据库路径**：可由用户在设置页自选，优先级为「用户选择 > 默认位置」。
+  - 用户选择的路径持久化在应用配置目录的 `db_path.txt`（`src-tauri/src/config.rs` 管理），启动时读取；配置指向的文件已不存在时回落到默认位置，并在设置页提示。
+  - 默认位置：开发（`debug_assertions`）为 `../data/tasks.dev.db`（相对 src-tauri 工作目录，即仓库根 `data/tasks.dev.db`）；发布为 `app_data_dir()/data/tasks.db`。
+  - 切换是**运行期生效**的：`set_db_path` 先试开新库（打不开就报错、当前连接不动），成功后再写配置并替换 `AppState.db` 里的连接；前端拿到结果要整体重拉一遍数据。
 - **数据库迁移**：`storage/schema.rs` 用 `schema_migrations` 表做线性版本迁移（当前到 **version 9**：v2 attachments、v3 time_spent、v4 完成时间索引、v5 回收站索引、v6 started_at、v7 历史数据回填、v8 password_entries 表、v9 tasks.parent_id 子任务）。新增 schema 变更时追加一个 `if version < N { ... }` 块，不要修改已有块。
 - **子任务（`tasks.parent_id`）**：子任务**复用 `tasks` 表**，靠自关联的 `parent_id` 区分（`ON DELETE CASCADE`），因此状态机、开始/完成时间与耗时口径全部与主任务同一套逻辑，不存在第二份实现。只允许一层嵌套（子任务不能再有子任务）。项目继承父任务；换项目时子任务跟着走。
   - **状态不联动**：子任务全部完成**不会**自动把主任务标记完成，只在卡片上给提示，由用户手动改主任务状态。
@@ -118,6 +121,7 @@ cargo build
 - `update_task_details` 的可空字段（description/attachments/due_date/completed_at/started_at/time_spent）是三层语义：键不传 = 不修改，显式传 `null` = 清空，传值 = 写入。Rust 侧用 `Option<Option<T>>` + 自定义反序列化器区分（见 `models/task.rs` 的 `de_nullable`），新增可空字段时沿用同一写法。密码模块的 `UpdatePasswordInput`（username/category/note/url）沿用同一套语义，复用同一个 `de_nullable`（全 crate 只有 `models/task.rs` 一份实现）。
 - 回收站列表查询不取 `attachments` 列（base64 图片可能几百 KB），见 `db.rs` 的 `TASK_COLUMNS_WITHOUT_ATTACHMENTS`；`list_deleted_tasks` 的 `page_size` 传 0 表示不分页全量返回（前端回收站即如此调用）。
 - **密码相关命令**（`commands/password_cmd.rs`）：`list_passwords`（`PasswordQuery`：keyword / category / 分页）、`create_password`、`update_password`（参数名 `passwordId`）、`delete_password`、`list_password_categories`。`PasswordQuery.category` 传空串表示「只看未分类」；前端用 `types/password.ts` 的 `UNCATEGORIZED` 哨兵值表示未分类，发给后端前换成空串。密码条目的列清单统一用 `db.rs` 的 `PASSWORD_COLUMNS` 常量，新增字段只改该常量并对齐 `map_password` 的索引。
+- **应用/数据库相关命令**（`commands/app_cmd.rs`）：`get_app_info`（返回当前库路径、默认位置、版本、schema 版本、启动提示）、`set_db_path`（参数 `path`，切库并立即生效）、`reset_db_path`（切回默认位置）。前端选文件用 `@tauri-apps/plugin-dialog` 的 `open()`（需要在 `capabilities/default.json` 里开 `dialog:default`）。
 
 ## 代码风格
 
@@ -137,7 +141,7 @@ cargo build
 
 - 数据库文件（`data/*.db*`）包含用户真实数据，已 git 忽略；不要提交、不要读取生产库 `data/tasks.db` 用于调试（开发用 `tasks.dev.db`）。
 - `tauri.conf.json` 中 `csp: null`（未启用 CSP）——这是已知现状，改动安全策略需谨慎评估对 Vditor 等依赖的影响。
-- 新窗口能力必须在 `src-tauri/capabilities/default.json` 中显式声明权限，否则前端调用会被拒绝（当前已声明 set-always-on-top、set-size、start-dragging、minimize/maximize/close 等窗口权限与 `shell:default`）。
+- 新窗口能力必须在 `src-tauri/capabilities/default.json` 中显式声明权限，否则前端调用会被拒绝（当前已声明 set-always-on-top、set-size、start-dragging、minimize/maximize/close 等窗口权限与 `shell:default`、`dialog:default`）。
 - 任务 `attachments` 字段存粘贴图片的 base64 数据，注意数据体积（列表查询应使用不含附件的列清单）。
 - **密码条目以明文保存在 SQLite 里**（`password_entries.password`），这是用户明确选择的设计。数据库文件、备份文件、以及任何以当前用户身份运行的进程都能读到明文密码。相关提示已写在设置页与 README；**不要**在日志、错误信息或提交历史里打印密码内容。
 - 不要运行具有破坏性的 git 命令（push、reset --hard 等），除非用户明确要求。

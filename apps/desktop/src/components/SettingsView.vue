@@ -1,21 +1,33 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue';
+import { open } from '@tauri-apps/plugin-dialog';
 import { api } from '../lib/api';
 import { useUiStore } from '../stores/uiStore';
 import { useSettingsStore } from '../stores/settingsStore';
 import { useTaskStore } from '../stores/taskStore';
+import { useProjectStore } from '../stores/projectStore';
+import { useSubtaskStore } from '../stores/subtaskStore';
+import { usePasswordStore } from '../stores/passwordStore';
 import { DATE_RANGE_OPTIONS, type DateRangeKey, type AppInfo } from '../types/task';
-import { Copy, RotateCcw, Trash2 } from 'lucide-vue-next';
+import { Copy, RotateCcw, Trash2, FolderOpen } from 'lucide-vue-next';
 
 const uiStore = useUiStore();
 const settingsStore = useSettingsStore();
 const taskStore = useTaskStore();
+const projectStore = useProjectStore();
+const subtaskStore = useSubtaskStore();
+const passwordStore = usePasswordStore();
 
 const appInfo = ref<AppInfo | null>(null);
+/** 数据库路径输入框（可手动填写绝对路径） */
+const dbPathInput = ref('');
+/** 切换数据库进行中，避免重复点击 */
+const switchingDb = ref(false);
 
 onMounted(async () => {
   try {
     appInfo.value = await api.getAppInfo();
+    dbPathInput.value = appInfo.value.db_path;
   } catch {
     // 拿不到也不影响其它设置项
   }
@@ -46,6 +58,88 @@ async function copyDbPath() {
     uiStore.showMessage('数据库路径已复制', 'success');
   } catch {
     uiStore.showMessage('复制失败，请手动选中复制', 'error');
+  }
+}
+
+/**
+ * 切换数据库后，所有视图手里的都是旧库的数据，必须整体重拉一遍。
+ * 顺带把视图切回待办列表 —— 旧库里的项目在新库中多半不存在。
+ */
+async function reloadAllData() {
+  taskStore.closeTask();
+  projectStore.currentViewId = 'inbox';
+  await projectStore.loadProjects();
+  await subtaskStore.loadAll();
+  await taskStore.loadTasks();
+  await passwordStore.load();
+  await passwordStore.loadCategories();
+}
+
+/** 切换到指定数据库文件 */
+async function applyDbPath(path: string) {
+  switchingDb.value = true;
+  try {
+    const info = await api.setDbPath(path);
+    appInfo.value = info;
+    dbPathInput.value = info.db_path;
+    await reloadAllData();
+    uiStore.showMessage('数据库已切换', 'success');
+  } catch (e: any) {
+    uiStore.showMessage(e.message || '切换失败', 'error');
+  } finally {
+    switchingDb.value = false;
+  }
+}
+
+/** 打开系统文件对话框挑一个数据库文件 */
+async function browseDbFile() {
+  try {
+    const picked = await open({
+      title: '选择数据库文件',
+      multiple: false,
+      directory: false,
+      filters: [
+        { name: 'SQLite 数据库', extensions: ['db', 'sqlite', 'sqlite3', 'db3'] },
+        { name: '所有文件', extensions: ['*'] },
+      ],
+    });
+    if (typeof picked !== 'string' || !picked) return;
+    dbPathInput.value = picked;
+    await applyDbPath(picked);
+  } catch (e: any) {
+    uiStore.showMessage(e.message || '打开文件对话框失败', 'error');
+  }
+}
+
+/** 直接使用输入框里填的路径 */
+async function applyTypedPath() {
+  const p = dbPathInput.value.trim();
+  if (!p) {
+    uiStore.showMessage('请先填写数据库文件路径', 'error');
+    return;
+  }
+  await applyDbPath(p);
+}
+
+/** 恢复默认数据库位置 */
+async function resetDbPath() {
+  const fallback = appInfo.value?.default_db_path || '默认位置';
+  const ok = await uiStore.confirm(
+    '恢复默认数据库位置？',
+    `将切换回 ${fallback}，并记住这个选择。当前数据库文件不会被删除。`
+  );
+  if (!ok) return;
+  switchingDb.value = true;
+  try {
+    const info = await api.resetDbPath();
+    appInfo.value = info;
+    dbPathInput.value = info.db_path;
+    await reloadAllData();
+    uiStore.showMessage('已恢复默认数据库位置', 'success');
+  } catch (e: any) {
+    uiStore.showMessage(e.message || '恢复失败', 'error');
+  } finally {
+    switchingDb.value = false;
   }
 }
 
@@ -240,6 +334,50 @@ async function resetSettings() {
           <p class="text-[11px] text-amber-600 mt-1.5">
             注意：密码库中的密码以明文保存在这个数据库里，请注意设备与备份文件的安全
           </p>
+          <p v-if="appInfo?.startup_notice" class="text-[11px] text-amber-600 mt-1.5">
+            {{ appInfo.startup_notice }}
+          </p>
+        </div>
+
+        <!-- 更换数据库文件 -->
+        <div class="py-3 border-t border-slate-50">
+          <p class="text-[13px] text-slate-700">更换数据库文件</p>
+          <p class="text-[11px] text-slate-400 mt-0.5">切换后立即生效，并记住这个位置，下次启动直接用它</p>
+          <div class="flex items-center gap-2 mt-2">
+            <input
+              v-model="dbPathInput"
+              placeholder="数据库文件的完整路径，例如 D:\data\tasks.db"
+              :disabled="switchingDb"
+              class="flex-1 min-w-0 bg-slate-50 border border-slate-100 rounded-lg px-3 py-2 text-[12px] text-slate-600 outline-none focus:ring-2 focus:ring-blue-200 disabled:opacity-50"
+            />
+            <button
+              @click="browseDbFile"
+              :disabled="switchingDb"
+              class="flex items-center space-x-1 px-2.5 py-2 rounded-lg text-[12px] text-slate-600 bg-slate-100 hover:bg-slate-200 transition-colors shrink-0 disabled:opacity-40"
+            >
+              <FolderOpen class="w-3 h-3" />
+              <span>浏览</span>
+            </button>
+            <button
+              @click="applyTypedPath"
+              :disabled="switchingDb"
+              class="px-2.5 py-2 rounded-lg text-[12px] text-white bg-blue-600 hover:bg-blue-700 transition-colors shrink-0 disabled:opacity-40"
+            >
+              应用
+            </button>
+          </div>
+          <div class="flex items-center gap-3 mt-2">
+            <button
+              @click="resetDbPath"
+              :disabled="switchingDb"
+              class="flex items-center space-x-1 px-2.5 py-1.5 rounded-lg text-[12px] text-slate-600 bg-slate-100 hover:bg-slate-200 transition-colors shrink-0 disabled:opacity-40"
+            >
+              <RotateCcw class="w-3 h-3" />
+              <span>恢复默认位置</span>
+            </button>
+            <span class="text-[11px] text-slate-400 truncate">默认位置：{{ appInfo?.default_db_path || '—' }}</span>
+          </div>
+          <p class="text-[11px] text-slate-400 mt-1.5">切换只改「用哪个文件」，不会删除或改动原来的数据库文件</p>
         </div>
 
         <div class="flex items-center justify-between py-3 border-t border-slate-50">

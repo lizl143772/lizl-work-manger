@@ -26,6 +26,15 @@ const settingsStore = useSettingsStore();
 
 onMounted(async () => {
   uiStore.applyPinOnStartup();
+
+  // 数据库位置异常时提示一句（比如上次用的库文件不见了、已回落到默认位置）
+  try {
+    const info = await api.getAppInfo();
+    if (info.startup_notice) uiStore.showMessage(info.startup_notice, 'info');
+  } catch {
+    // 拿不到就不提示
+  }
+
   await projectStore.loadProjects();
   await taskStore.loadTasks();
 

@@ -33,6 +33,10 @@ export const api = {
 
   // App
   getAppInfo: () => invoke<AppInfo>('get_app_info'),
+  /** 切换数据库文件，立即生效；返回切换后的应用信息 */
+  setDbPath: (path: string) => invoke<AppInfo>('set_db_path', { path }),
+  /** 恢复默认数据库位置 */
+  resetDbPath: () => invoke<AppInfo>('reset_db_path'),
 
   // Projects
   listProjects: (includeArchived: boolean = false) => invoke<Project[]>('list_projects', { includeArchived }),

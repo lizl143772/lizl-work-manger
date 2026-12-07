@@ -232,7 +232,12 @@ export interface TaskStats {
 
 /** 应用信息（设置页展示） */
 export interface AppInfo {
+  /** 当前正在使用的数据库文件绝对路径 */
   db_path: string;
+  /** 默认位置（未选择自定义路径时的回落位置） */
+  default_db_path: string;
   version: string;
   schema_version: number;
+  /** 启动时的提示信息，比如配置指向的库已不存在、回落到默认位置 */
+  startup_notice: string | null;
 }
