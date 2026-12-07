@@ -250,6 +250,18 @@ const filteredTasks = computed(() => {
       <p v-if="!isCompletedView && filteredTasks.length === 0" class="mx-6 mt-4 text-xs text-slate-400 border border-dashed border-slate-200 rounded-xl py-6 text-center">
         该分类下暂无任务
       </p>
+
+      <!-- 超过一页时按需加载，不再被 100 条上限截断 -->
+      <div v-if="taskStore.hasMore" class="flex flex-col items-center gap-1 py-6">
+        <button
+          @click="taskStore.loadMore()"
+          :disabled="taskStore.loadingMore"
+          class="px-4 py-1.5 text-[13px] font-medium text-blue-600 bg-blue-50 hover:bg-blue-100 rounded-full transition-colors disabled:opacity-50"
+        >
+          {{ taskStore.loadingMore ? '加载中…' : '加载更多' }}
+        </button>
+        <span class="text-[11px] text-slate-400 tabular-nums">已显示 {{ taskStore.tasks.length }} / {{ taskStore.total }} 条</span>
+      </div>
     </div>
   </div>
 </template>

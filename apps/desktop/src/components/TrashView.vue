@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue';
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue';
 import { api } from '../lib/api';
 import { useProjectStore } from '../stores/projectStore';
 import { useUiStore } from '../stores/uiStore';
@@ -39,7 +39,11 @@ async function load() {
   }
 }
 
-onMounted(load);
+onMounted(() => {
+  load();
+  window.addEventListener('wm:data-version', load);
+});
+onBeforeUnmount(() => window.removeEventListener('wm:data-version', load));
 
 // 搜索防抖，避免每敲一个字就查一次
 let searchTimer: number | null = null;

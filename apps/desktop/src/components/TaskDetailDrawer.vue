@@ -4,11 +4,15 @@ import type { Task, TaskStatus, TaskUpdateInput } from '../types/task';
 import { useTaskStore } from '../stores/taskStore';
 import { useUiStore } from '../stores/uiStore';
 import { useProjectStore } from '../stores/projectStore';
+import { useIntegrationStore } from '../stores/integrationStore';
+import { api } from '../lib/api';
 import { taskDurationText } from '../lib/duration';
 import SubtaskSection from './SubtaskSection.vue';
 import TaskTimeModal from './TaskTimeModal.vue';
+import PublishTaskDialog from './PublishTaskDialog.vue';
 import {
   Circle, PlayCircle, CheckCircle2, X, Calendar, Flag, Trash2, Clock, FolderInput,
+  Link2, CloudUpload, StickyNote, Search, ExternalLink,
 } from 'lucide-vue-next';
 import Vditor from 'vditor';
 import 'vditor/dist/index.css';
@@ -19,6 +23,7 @@ const emit = defineEmits<{ close: [] }>();
 const taskStore = useTaskStore();
 const uiStore = useUiStore();
 const projectStore = useProjectStore();
+const integrationStore = useIntegrationStore();
 
 /** 抽屉里展示的任务；任务被删掉后自动关闭抽屉 */
 const task = computed<Task | null>(() => {
@@ -37,6 +42,121 @@ watch(
 );
 
 const close = () => emit('close');
+
+// ---------- 全量详情 / 附件 ----------
+// 列表只返回摘要（附件为 null），抽屉打开时按需取全量附件，避免列表携带大字段。
+
+const fullTask = ref<Task | null>(null);
+const noteBuffer = ref('');
+
+async function loadFullTask() {
+  const id = task.value?.id;
+  if (!id) {
+    fullTask.value = null;
+    return;
+  }
+  try {
+    const loaded = await api.getTask(id);
+    fullTask.value = loaded;
+    noteBuffer.value = loaded.personal_note ?? '';
+  } catch {
+    fullTask.value = null;
+  }
+}
+
+// ---------- 远端关联 / 个人备注 ----------
+
+const showPublish = ref(false);
+const showBind = ref(false);
+const bindSiteId = ref('');
+const bindRemoteId = ref('');
+const binding = ref(false);
+
+watch(
+  () => task.value?.id,
+  () => {
+    noteBuffer.value = task.value?.personal_note ?? '';
+    loadFullTask();
+  },
+  { immediate: true }
+);
+
+async function savePersonalNote() {
+  const t = task.value;
+  if (!t) return;
+  const value = noteBuffer.value.trim();
+  if ((value || null) === (t.personal_note || null)) return;
+  try {
+    await taskStore.updateDetails(t.id, { personal_note: value || null });
+    uiStore.showMessage('个人备注已保存（不会写入禅道正文）', 'success');
+  } catch (e: any) {
+    uiStore.showMessage(e.message || '保存个人备注失败', 'error');
+  }
+}
+
+async function bindExisting() {
+  const t = task.value;
+  if (!t) return;
+  const siteId = bindSiteId.value || integrationStore.defaultSite?.id || '';
+  const remoteId = bindRemoteId.value.trim();
+  if (!siteId || !remoteId) {
+    uiStore.showMessage('请选择站点并填写远端任务编号', 'error');
+    return;
+  }
+  binding.value = true;
+  try {
+    // 若该任务有 unknown/failed 的发布操作，绑定成功后一并接回原 operation。
+    await integrationStore.loadOperations().catch(() => {});
+    const pending = integrationStore.operations.find(
+      o => o.task_id === t.id && ['unknown', 'pending', 'sending', 'failed'].includes(o.status)
+    );
+    const res = await integrationStore.bindRemoteTask({
+      task_id: t.id,
+      site_id: siteId,
+      remote_id: remoteId,
+      expected_revision: t.revision,
+      operation_id: pending?.operation_id,
+    });
+    uiStore.showMessage(`已绑定禅道任务 #${res.remote.remote_id}`, 'success');
+    showBind.value = false;
+    bindRemoteId.value = '';
+    await taskStore.loadTasks();
+    await loadFullTask();
+  } catch (e: any) {
+    uiStore.showMessage(e.message || '绑定失败', 'error');
+  } finally {
+    binding.value = false;
+  }
+}
+
+async function openRemote(url: string | null | undefined) {
+  if (!url) return;
+  try {
+    await api.openExternalUrl(url);
+  } catch (e: any) {
+    uiStore.showMessage(e.message || '打开链接失败', 'error');
+  }
+}
+
+async function onPublished() {
+  showPublish.value = false;
+  await taskStore.loadTasks();
+  await loadFullTask();
+}
+
+const remoteStateLabel = computed(() => {
+  const state = task.value?.remote?.remote_state;
+  switch (state) {
+    case 'todo': return '未开始';
+    case 'in_progress': return '进行中';
+    case 'paused': return '已暂停';
+    case 'completed': return '已完成';
+    case 'closed_done': return '已关闭·完成';
+    case 'cancelled': return '已取消';
+    case 'closed_cancel': return '已关闭·取消';
+    default: return task.value?.remote?.raw_status || '状态未知';
+  }
+});
 
 // ---------- 标题 ----------
 
@@ -73,9 +193,10 @@ let vditorInstance: Vditor | null = null;
 const descBuffer = ref('');
 
 const attachments = computed<string[]>(() => {
-  if (!task.value?.attachments) return [];
+  const raw = fullTask.value?.attachments ?? task.value?.attachments;
+  if (!raw) return [];
   try {
-    return JSON.parse(task.value.attachments);
+    return JSON.parse(raw);
   } catch {
     return [];
   }
@@ -115,6 +236,7 @@ async function onPaste(e: ClipboardEvent) {
     e.preventDefault();
     const current = [...attachments.value, ...newImages];
     await taskStore.updateDetails(task.value!.id, { attachments: JSON.stringify(current) });
+    await loadFullTask();
   }
 }
 
@@ -133,6 +255,7 @@ async function onUploadImg(files: Array<File>) {
   if (newImages.length > 0 && task.value) {
     const current = [...attachments.value, ...newImages];
     await taskStore.updateDetails(task.value.id, { attachments: JSON.stringify(current) });
+    await loadFullTask();
   }
 }
 
@@ -141,6 +264,7 @@ async function removeImage(index: number) {
   const current = [...attachments.value];
   current.splice(index, 1);
   await taskStore.updateDetails(task.value.id, { attachments: JSON.stringify(current) });
+  await loadFullTask();
 }
 
 // ---------- 状态 / 优先级 / 项目 ----------
@@ -262,6 +386,9 @@ watch(
 
 onMounted(async () => {
   window.addEventListener('keydown', onKeydown);
+  await integrationStore.loadConfig().catch(() => {});
+  await integrationStore.loadOperations().catch(() => {});
+  if (!bindSiteId.value) bindSiteId.value = integrationStore.defaultSite?.id || '';
   await createVditor();
 });
 
@@ -385,6 +512,94 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
+            <!-- 禅道远端关联 -->
+            <div class="rounded-xl border border-slate-100 bg-slate-50/60 px-3 py-2.5 space-y-1.5">
+              <div class="flex items-center gap-2">
+                <Link2 class="w-3.5 h-3.5 text-indigo-500" />
+                <span class="text-[12px] font-medium text-slate-600">禅道</span>
+                <div class="flex-1"></div>
+                <template v-if="task.remote">
+                  <span class="text-[11px] px-1.5 py-0.5 rounded-md bg-indigo-50 border border-indigo-100 text-indigo-600">
+                    {{ task.remote.site_name }} #{{ task.remote.remote_id }}
+                  </span>
+                  <span class="text-[11px] text-slate-500">{{ remoteStateLabel }}</span>
+                </template>
+                <span v-else class="text-[11px] text-slate-400">未关联</span>
+              </div>
+              <template v-if="task.remote">
+                <div class="flex items-center gap-3 text-[11px] text-slate-400">
+                  <span v-if="task.remote.raw_status">原始状态：{{ task.remote.raw_status }}</span>
+                  <span v-if="task.remote.last_synced_at">同步于 {{ formatDate(task.remote.last_synced_at) }}</span>
+                </div>
+                <a
+                  v-if="task.remote.web_url"
+                  :href="task.remote.web_url"
+                  target="_blank"
+                  rel="noreferrer"
+                  @click.prevent="openRemote(task.remote.web_url)"
+                  class="inline-flex items-center gap-1 text-[12px] text-indigo-600 hover:text-indigo-700"
+                  title="在浏览器打开禅道任务"
+                >
+                  <ExternalLink class="w-3 h-3" />
+                  <span>打开禅道任务</span>
+                </a>
+              </template>
+              <div v-else class="flex items-center gap-2">
+                <button
+                  @click="showPublish = true"
+                  class="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-white bg-indigo-600 hover:bg-indigo-700"
+                >
+                  <CloudUpload class="w-3 h-3" />
+                  <span>发布到禅道</span>
+                </button>
+                <button
+                  @click="showBind = true; bindSiteId = integrationStore.defaultSite?.id || ''"
+                  class="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] text-slate-600 bg-white border border-slate-200 hover:bg-slate-100"
+                >
+                  <Search class="w-3 h-3" />
+                  <span>绑定已有</span>
+                </button>
+              </div>
+
+              <!-- 绑定已有远端任务 -->
+              <div v-if="showBind" class="pt-1.5 space-y-1.5 border-t border-slate-200/60">
+                <div class="flex items-center gap-1.5">
+                  <select v-model="bindSiteId" class="flex-1 bg-white border border-slate-200 rounded-md px-2 py-1 text-[11px]">
+                    <option value="">选择站点</option>
+                    <option v-for="s in integrationStore.sites" :key="s.id" :value="s.id">{{ s.name }}</option>
+                  </select>
+                  <input
+                    v-model="bindRemoteId"
+                    placeholder="远端任务编号"
+                    class="w-28 bg-white border border-slate-200 rounded-md px-2 py-1 text-[11px]"
+                  />
+                  <button
+                    @click="bindExisting"
+                    :disabled="binding"
+                    class="px-2 py-1 rounded-md text-[11px] text-white bg-slate-700 hover:bg-slate-800 disabled:opacity-50"
+                  >{{ binding ? '绑定中…' : '绑定' }}</button>
+                  <button @click="showBind = false" class="px-2 py-1 rounded-md text-[11px] text-slate-500 hover:bg-slate-100">取消</button>
+                </div>
+                <p class="text-[10px] text-slate-400">先 GET 核验远端任务存在才绑定；不会创建新任务，也不会按标题猜测。</p>
+              </div>
+            </div>
+
+            <!-- 个人备注（与远端正文分开） -->
+            <div>
+              <div class="flex items-center gap-2 mb-1.5">
+                <StickyNote class="w-3.5 h-3.5 text-amber-500" />
+                <span class="text-[12px] font-medium text-slate-400">个人备注</span>
+                <span class="text-[11px] text-slate-300">只保存在本地，不会同步到禅道正文</span>
+              </div>
+              <textarea
+                v-model="noteBuffer"
+                @blur="savePersonalNote"
+                rows="3"
+                placeholder="记录只有自己需要的信息…"
+                class="w-full bg-amber-50/40 border border-amber-100 rounded-lg px-3 py-2 text-[12px] text-slate-700 placeholder:text-slate-300 outline-none focus:ring-2 focus:ring-amber-200 resize-y"
+              ></textarea>
+            </div>
+
             <!-- 描述 -->
             <div>
               <div class="flex items-center gap-2 mb-1.5">
@@ -471,6 +686,14 @@ onBeforeUnmount(() => {
             :task="task"
             @close="showTimeModal = false"
             @save="saveTime"
+          />
+
+          <!-- 发布到禅道 -->
+          <PublishTaskDialog
+            v-if="showPublish"
+            :task="task"
+            @close="showPublish = false"
+            @published="onPublished"
           />
         </div>
       </div>

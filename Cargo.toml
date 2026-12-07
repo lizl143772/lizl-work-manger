@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "crates/todo-core",
+    "crates/wm-mcp",
+    "crates/work-manager-mcp",
     "src-tauri"
 ]
 resolver = "2"

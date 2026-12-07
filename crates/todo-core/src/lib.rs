@@ -1,15 +1,29 @@
 pub mod error;
+pub mod integrations;
 pub mod models;
+pub mod services;
 pub mod storage;
 
 pub use error::{Result, TodoError};
-pub use models::task::{
-    Task, TaskStatus, CreateTaskInput, TaskQuery, TaskPage, DailyActivity, ActivityItem,
-    BreakdownBucket, TaskStats,
+pub use integrations::{AdapterError, ZenTaoAdapter};
+pub use models::integration::{
+    AppInfo, BindRemoteTaskInput, BindRemoteTaskResult, CliProbe, CreateRemoteTaskPayload,
+    ExecutionInfo, IntegrationConfig, IntegrationSiteInput, OperationInfo, PreparePublishInput,
+    PublishFields, PublishInput, PublishPreview, PublishResult, RemoteLinkInfo, RemoteRef,
+    RemoteTaskData, RemoteTaskPage, RemoteTaskState, SiteConfig, SyncInput, SyncOutcome, SyncScope,
+    SyncStatus, ZenTaoContext,
 };
-pub use models::project::{Project, CreateProjectInput, UpdateProjectInput, TaskCountsSummary};
 pub use models::password::{
-    PasswordEntry, CreatePasswordInput, UpdatePasswordInput, PasswordQuery,
-    PasswordPage, PasswordCategory,
+    CreatePasswordInput, PasswordCategory, PasswordEntry, PasswordPage, PasswordQuery,
+    UpdatePasswordInput,
+};
+pub use models::project::{CreateProjectInput, Project, TaskCountsSummary, UpdateProjectInput};
+pub use models::task::{
+    ActivityItem, BreakdownBucket, CreateTaskInput, DailyActivity, Task, TaskPage, TaskQuery,
+    TaskStats, TaskStatus,
+};
+pub use services::{
+    DataSpaceSnapshot, McpRuntimeConfig, ServiceAppInfo, ServiceError, ServiceResult,
+    WorkManagerService,
 };
 pub use storage::db::Database;

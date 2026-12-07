@@ -1,11 +1,11 @@
-use rusqlite::Connection;
 use crate::error::Result;
+use rusqlite::Connection;
 
 pub fn migrate(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             version INTEGER PRIMARY KEY NOT NULL
-        );"
+        );",
     )?;
 
     let version: i32 = conn.query_row(
@@ -63,7 +63,7 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
             ON tasks(project_id, status, priority, created_at) WHERE deleted_at IS NULL;
 
             INSERT INTO schema_migrations (version) VALUES (1);
-            "
+            ",
         )?;
         tx.commit()?;
     }
@@ -74,7 +74,7 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
             "
             ALTER TABLE tasks ADD COLUMN attachments TEXT;
             INSERT INTO schema_migrations (version) VALUES (2);
-            "
+            ",
         )?;
         tx.commit()?;
     }
@@ -85,7 +85,7 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
             "
             ALTER TABLE tasks ADD COLUMN time_spent INTEGER;
             INSERT INTO schema_migrations (version) VALUES (3);
-            "
+            ",
         )?;
         tx.commit()?;
     }
@@ -98,7 +98,7 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
             CREATE INDEX IF NOT EXISTS idx_tasks_completed_at
             ON tasks(completed_at) WHERE deleted_at IS NULL;
             INSERT INTO schema_migrations (version) VALUES (4);
-            "
+            ",
         )?;
         tx.commit()?;
     }
@@ -111,7 +111,7 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
             CREATE INDEX IF NOT EXISTS idx_tasks_deleted_at
             ON tasks(deleted_at) WHERE deleted_at IS NOT NULL;
             INSERT INTO schema_migrations (version) VALUES (5);
-            "
+            ",
         )?;
         tx.commit()?;
     }
@@ -124,7 +124,7 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
             "
             ALTER TABLE tasks ADD COLUMN started_at TEXT;
             INSERT INTO schema_migrations (version) VALUES (6);
-            "
+            ",
         )?;
         tx.commit()?;
     }
@@ -193,7 +193,7 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
             ON password_entries(category);
 
             INSERT INTO schema_migrations (version) VALUES (8);
-            "
+            ",
         )?;
         tx.commit()?;
     }
@@ -215,6 +215,203 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
             CREATE INDEX IF NOT EXISTS idx_tasks_parent_id ON tasks(parent_id);
 
             INSERT INTO schema_migrations (version) VALUES (9);
+            ",
+        )?;
+        tx.commit()?;
+    }
+
+    if version < 10 {
+        // 禅道集成：数据空间身份、站点/同步范围、远端映射与快照、同步作业、
+        // 发布预览/outbox、操作审计、本地幂等键。全部是追加迁移，不改 v1–v9。
+        //
+        // tasks 只增加两个必要的本地字段：
+        // - revision：乐观并发版本号（MCP update_task / 发布确认使用）
+        // - personal_note：个人备注，与远端正文分开保存
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS data_space_meta (
+                key TEXT PRIMARY KEY NOT NULL,
+                value TEXT NOT NULL
+            );
+
+            ALTER TABLE tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;
+            ALTER TABLE tasks ADD COLUMN personal_note TEXT;
+
+            CREATE TABLE IF NOT EXISTS integration_sites (
+                id TEXT PRIMARY KEY NOT NULL,
+                provider TEXT NOT NULL DEFAULT 'zentao',
+                name TEXT NOT NULL,
+                base_url TEXT NOT NULL,
+                profile_ref TEXT,
+                account TEXT,
+                display_name TEXT,
+                server_version TEXT,
+                cli_version TEXT,
+                capabilities_json TEXT NOT NULL DEFAULT '[]',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                CHECK (enabled IN (0, 1))
+            );
+
+            CREATE TABLE IF NOT EXISTS integration_scopes (
+                id TEXT PRIMARY KEY NOT NULL,
+                site_id TEXT NOT NULL REFERENCES integration_sites(id) ON DELETE CASCADE,
+                account TEXT NOT NULL DEFAULT '',
+                execution_ids_json TEXT NOT NULL DEFAULT '[]',
+                assignment_filter TEXT NOT NULL DEFAULT 'assignedTo',
+                status_filter TEXT NOT NULL DEFAULT 'all',
+                history_days INTEGER NOT NULL DEFAULT 90,
+                interval_minutes INTEGER NOT NULL DEFAULT 5,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                CHECK (enabled IN (0, 1))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_integration_scopes_site
+            ON integration_scopes(site_id);
+
+            CREATE TABLE IF NOT EXISTS remote_links (
+                id TEXT PRIMARY KEY NOT NULL,
+                local_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+                site_id TEXT NOT NULL REFERENCES integration_sites(id) ON DELETE CASCADE,
+                object_type TEXT NOT NULL DEFAULT 'task',
+                remote_id TEXT NOT NULL,
+                raw_status TEXT,
+                remote_state TEXT,
+                availability TEXT NOT NULL DEFAULT 'active',
+                web_url TEXT,
+                ignored_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(site_id, object_type, remote_id)
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_remote_links_local_identity
+            ON remote_links(local_task_id, site_id, object_type)
+            WHERE local_task_id IS NOT NULL;
+
+            CREATE INDEX IF NOT EXISTS idx_remote_links_local_task
+            ON remote_links(local_task_id)
+            WHERE local_task_id IS NOT NULL;
+
+            CREATE TABLE IF NOT EXISTS remote_snapshots (
+                link_id TEXT PRIMARY KEY NOT NULL REFERENCES remote_links(id) ON DELETE CASCADE,
+                account TEXT,
+                base_json TEXT NOT NULL,
+                remote_version TEXT,
+                remote_updated_at TEXT,
+                content_hash TEXT,
+                last_seen_at TEXT NOT NULL,
+                estimate REAL,
+                consumed REAL,
+                left_hours REAL,
+                raw_status TEXT,
+                remote_state TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_checkpoints (
+                scope_id TEXT PRIMARY KEY NOT NULL REFERENCES integration_scopes(id) ON DELETE CASCADE,
+                cursor_json TEXT,
+                last_success_at TEXT,
+                last_full_scan_at TEXT,
+                last_error TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_jobs (
+                id TEXT PRIMARY KEY NOT NULL,
+                scope_id TEXT,
+                site_id TEXT,
+                state TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'full',
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                pages_total INTEGER,
+                pages_done INTEGER NOT NULL DEFAULT 0,
+                tasks_seen INTEGER NOT NULL DEFAULT 0,
+                tasks_created INTEGER NOT NULL DEFAULT 0,
+                tasks_updated INTEGER NOT NULL DEFAULT 0,
+                tasks_skipped INTEGER NOT NULL DEFAULT 0,
+                complete INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                data_space_id TEXT,
+                generation INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_sync_jobs_scope_started
+            ON sync_jobs(scope_id, started_at DESC);
+
+            CREATE TABLE IF NOT EXISTS publish_previews (
+                id TEXT PRIMARY KEY NOT NULL,
+                task_id TEXT NOT NULL,
+                site_id TEXT NOT NULL,
+                execution_id INTEGER NOT NULL,
+                task_revision INTEGER NOT NULL DEFAULT 0,
+                payload_hash TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                missing_fields_json TEXT NOT NULL DEFAULT '[]',
+                warnings_json TEXT NOT NULL DEFAULT '[]',
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_publish_previews_task
+            ON publish_previews(task_id);
+
+            CREATE TABLE IF NOT EXISTS publish_outbox (
+                operation_id TEXT PRIMARY KEY NOT NULL,
+                space_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                site_id TEXT NOT NULL,
+                scope_id TEXT,
+                idempotency_key TEXT NOT NULL,
+                payload_hash TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                expected_revision INTEGER,
+                state TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                remote_id TEXT,
+                remote_web_url TEXT,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(space_id, idempotency_key)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_publish_outbox_task
+            ON publish_outbox(task_id);
+
+            CREATE TABLE IF NOT EXISTS operations (
+                id TEXT PRIMARY KEY NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                task_id TEXT,
+                site_id TEXT,
+                remote_id TEXT,
+                request_json TEXT,
+                result_json TEXT,
+                error_code TEXT,
+                error_message TEXT,
+                retryable INTEGER NOT NULL DEFAULT 0,
+                next_action TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS idempotency_keys (
+                space_id TEXT NOT NULL,
+                key TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                payload_hash TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (space_id, key)
+            );
+
+            INSERT INTO schema_migrations (version) VALUES (10);
             "
         )?;
         tx.commit()?;

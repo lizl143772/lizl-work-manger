@@ -1,46 +1,46 @@
 use tauri::State;
-use crate::AppState;
+
 use crate::commands::CommandResult;
-use todo_core::{Project, CreateProjectInput, UpdateProjectInput, TaskCountsSummary};
+use crate::AppState;
+use todo_core::{CreateProjectInput, Project, TaskCountsSummary, UpdateProjectInput};
 
 #[tauri::command]
-pub fn list_projects(state: State<AppState>, include_archived: bool) -> CommandResult<Vec<Project>> {
-    let db = state.db.lock().unwrap();
-    let res = db.list_projects(include_archived)?;
-    Ok(res)
+pub fn list_projects(
+    state: State<AppState>,
+    include_archived: bool,
+) -> CommandResult<Vec<Project>> {
+    Ok(state.service.list_projects(include_archived)?)
 }
 
 #[tauri::command]
 pub fn create_project(state: State<AppState>, input: CreateProjectInput) -> CommandResult<Project> {
-    let db = state.db.lock().unwrap();
-    let res = db.create_project(input)?;
-    Ok(res)
+    Ok(state.service.with_db(|db| db.create_project(input))?)
 }
 
 #[tauri::command]
-pub fn update_project(state: State<AppState>, project_id: String, input: UpdateProjectInput) -> CommandResult<Project> {
-    let db = state.db.lock().unwrap();
-    let res = db.update_project(&project_id, input)?;
-    Ok(res)
+pub fn update_project(
+    state: State<AppState>,
+    project_id: String,
+    input: UpdateProjectInput,
+) -> CommandResult<Project> {
+    Ok(state
+        .service
+        .with_db(|db| db.update_project(&project_id, input))?)
 }
 
 #[tauri::command]
 pub fn archive_project(state: State<AppState>, project_id: String) -> CommandResult<Project> {
-    let db = state.db.lock().unwrap();
-    let res = db.archive_project(&project_id)?;
-    Ok(res)
+    Ok(state
+        .service
+        .with_db(|db| db.archive_project(&project_id))?)
 }
 
 #[tauri::command]
 pub fn delete_project(state: State<AppState>, project_id: String) -> CommandResult<()> {
-    let mut db = state.db.lock().unwrap();
-    db.delete_project(&project_id)?;
-    Ok(())
+    Ok(state.service.with_db(|db| db.delete_project(&project_id))?)
 }
 
 #[tauri::command]
 pub fn get_task_counts(state: State<AppState>) -> CommandResult<TaskCountsSummary> {
-    let db = state.db.lock().unwrap();
-    let res = db.get_task_counts()?;
-    Ok(res)
+    Ok(state.service.get_task_counts()?)
 }

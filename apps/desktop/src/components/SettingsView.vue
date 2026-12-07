@@ -10,6 +10,8 @@ import { useSubtaskStore } from '../stores/subtaskStore';
 import { usePasswordStore } from '../stores/passwordStore';
 import { DATE_RANGE_OPTIONS, type DateRangeKey, type AppInfo } from '../types/task';
 import { Copy, RotateCcw, Trash2, FolderOpen } from 'lucide-vue-next';
+import IntegrationSettings from './IntegrationSettings.vue';
+import McpSettings from './McpSettings.vue';
 
 const uiStore = useUiStore();
 const settingsStore = useSettingsStore();
@@ -310,6 +312,12 @@ async function resetSettings() {
           </div>
         </div>
       </section>
+
+      <!-- 禅道集成 -->
+      <IntegrationSettings />
+
+      <!-- 应用 MCP -->
+      <McpSettings />
 
       <!-- 数据 -->
       <section class="bg-white rounded-2xl border border-slate-100 shadow-sm px-5 py-2">

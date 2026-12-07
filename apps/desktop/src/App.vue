@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onMounted } from 'vue';
+import { onMounted, onBeforeUnmount } from 'vue';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { useProjectStore } from './stores/projectStore';
 import { useTaskStore } from './stores/taskStore';
 import { useUiStore } from './stores/uiStore';
@@ -15,14 +16,28 @@ import TrashView from './components/TrashView.vue';
 import StatsView from './components/StatsView.vue';
 import SettingsView from './components/SettingsView.vue';
 import PasswordView from './components/PasswordView.vue';
+import SyncView from './components/SyncView.vue';
 import TaskDetailDrawer from './components/TaskDetailDrawer.vue';
 import GlobalOverlays from './components/GlobalOverlays.vue';
-import { CheckCircle2, ListTodo, CalendarDays, Trash2, BarChart3, Settings, KeyRound } from 'lucide-vue-next';
+import { CheckCircle2, ListTodo, CalendarDays, Trash2, BarChart3, Settings, KeyRound, CloudDownload } from 'lucide-vue-next';
 
 const projectStore = useProjectStore();
 const taskStore = useTaskStore();
 const uiStore = useUiStore();
 const settingsStore = useSettingsStore();
+
+let unlistenDataChanged: UnlistenFn | null = null;
+
+/** 后台同步 / MCP 写入后统一刷新任务、计数与依赖数据的视图 */
+async function refreshFromBackend() {
+  try {
+    await projectStore.loadProjects();
+    await taskStore.loadTasks();
+  } catch {
+    // 刷新失败不影响已有数据；下一次操作还会再试
+  }
+  window.dispatchEvent(new Event('wm:data-version'));
+}
 
 onMounted(async () => {
   uiStore.applyPinOnStartup();
@@ -47,6 +62,19 @@ onMounted(async () => {
   } catch {
     // 清理失败不影响正常使用
   }
+
+  // 同步/发布/MCP 修改后由 Rust 发事件；页面统一重拉受影响数据。
+  try {
+    unlistenDataChanged = await listen<string>('wm:data-changed', () => {
+      refreshFromBackend();
+    });
+  } catch {
+    // 非 Tauri 环境（例如纯前端预览）忽略
+  }
+});
+
+onBeforeUnmount(() => {
+  unlistenDataChanged?.();
 });
 </script>
 
@@ -82,6 +110,7 @@ onMounted(async () => {
               <BarChart3 v-else-if="projectStore.isStatsView" class="w-5 h-5" />
               <Settings v-else-if="projectStore.isSettingsView" class="w-5 h-5" />
               <KeyRound v-else-if="projectStore.isPasswordsView" class="w-5 h-5" />
+              <CloudDownload v-else-if="projectStore.isSyncView" class="w-5 h-5" />
               <ListTodo v-else class="w-5 h-5" />
             </div>
             <h1 class="text-2xl font-bold tracking-tight text-slate-800">{{ projectStore.currentViewName }}</h1>
@@ -111,6 +140,11 @@ onMounted(async () => {
         <!-- Password View -->
         <main v-else-if="projectStore.isPasswordsView" class="flex-1 overflow-hidden flex flex-col bg-slate-50/30">
           <PasswordView />
+        </main>
+
+        <!-- 禅道同步中心 -->
+        <main v-else-if="projectStore.isSyncView" class="flex-1 overflow-hidden flex flex-col bg-slate-50/30">
+          <SyncView />
         </main>
 
         <!-- Task List Area -->

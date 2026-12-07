@@ -10,11 +10,16 @@ import { useSubtaskStore } from './subtaskStore';
 export const useTaskStore = defineStore('task', () => {
   const tasks = ref<Task[]>([]);
   const loading = ref(false);
+  const loadingMore = ref(false);
   const error = ref<string | null>(null);
   const undoTimeout = ref<number | null>(null);
   const lastDeletedTask = ref<Task | null>(null);
   /** 右侧抽屉里正在查看的任务 id；null 表示抽屉关闭 */
   const openTaskId = ref<string | null>(null);
+  /** 当前已加载到第几页（每页 100 条，用于「加载更多」） */
+  const page = ref(1);
+  const total = ref(0);
+  const hasMore = computed(() => tasks.value.length < total.value);
 
   const projectStore = useProjectStore();
   const settingsStore = useSettingsStore();
@@ -43,10 +48,36 @@ export const useTaskStore = defineStore('task', () => {
     openTaskId.value = null;
   }
 
+  /** 构造当前视图的查询（分页由调用方指定） */
+  function buildQuery(p: number) {
+    const isCompletedView = projectStore.currentViewId === 'completed';
+    const isInboxView = projectStore.currentViewId === 'inbox';
+    // 项目视图展示全部状态（含已完成），待办列表只展示未完成
+    const isProjectView = !isInboxView && !isCompletedView;
+    const statuses: TaskStatus[] = isCompletedView
+      ? ['completed']
+      : isProjectView
+        ? ['todo', 'in_progress', 'completed']
+        : ['todo', 'in_progress'];
+    return {
+      project_id: isInboxView ? undefined : projectStore.currentViewActualId,
+      statuses,
+      created_from: dateRangeToFrom(dateRange.value),
+      // 「已完成」视图支持关键字搜索与按时间排序，其余视图走默认排序
+      keyword: isCompletedView ? completedKeyword.value.trim() || undefined : undefined,
+      sort_by: isCompletedView ? completedSortBy.value : undefined,
+      sort_desc: isCompletedView ? completedSortDesc.value : undefined,
+      page: p,
+      page_size: 100
+    };
+  }
+
   async function loadTasks() {
     // 日历 / 回收站 / 统计 / 设置这些视图不渲染任务列表，数据由各自组件取
     if (!projectStore.isTaskListView) {
       tasks.value = [];
+      total.value = 0;
+      page.value = 1;
       error.value = null;
       loading.value = false;
       return;
@@ -54,28 +85,10 @@ export const useTaskStore = defineStore('task', () => {
     loading.value = true;
     error.value = null;
     try {
-      const isCompletedView = projectStore.currentViewId === 'completed';
-      const isInboxView = projectStore.currentViewId === 'inbox';
-      // 项目视图展示全部状态（含已完成），待办列表只展示未完成
-      const isProjectView = !isInboxView && !isCompletedView;
-      const statuses: TaskStatus[] = isCompletedView
-        ? ['completed']
-        : isProjectView
-          ? ['todo', 'in_progress', 'completed']
-          : ['todo', 'in_progress'];
-      const query = {
-        project_id: isInboxView ? undefined : projectStore.currentViewActualId,
-        statuses,
-        created_from: dateRangeToFrom(dateRange.value),
-        // 「已完成」视图支持关键字搜索与按时间排序，其余视图走默认排序
-        keyword: isCompletedView ? completedKeyword.value.trim() || undefined : undefined,
-        sort_by: isCompletedView ? completedSortBy.value : undefined,
-        sort_desc: isCompletedView ? completedSortDesc.value : undefined,
-        page: 1,
-        page_size: 100
-      };
-      const res = await api.listTasks(query);
+      const res = await api.listTasks(buildQuery(1));
       tasks.value = res.items;
+      total.value = res.total;
+      page.value = 1;
       // 子任务一并取回：卡片上的进度徽标与展开区的子任务列表都靠它。
       // 取不到也不该影响任务列表本身，所以这里吞掉错误。
       await subtaskStore.loadAll().catch(() => {});
@@ -83,6 +96,24 @@ export const useTaskStore = defineStore('task', () => {
       error.value = e.message || '加载任务失败';
     } finally {
       loading.value = false;
+    }
+  }
+
+  /** 加载下一页（列表超过 100 条时不再被截断） */
+  async function loadMore() {
+    if (loadingMore.value || !hasMore.value) return;
+    loadingMore.value = true;
+    try {
+      const next = page.value + 1;
+      const res = await api.listTasks(buildQuery(next));
+      const existing = new Set(tasks.value.map(t => t.id));
+      tasks.value.push(...res.items.filter(t => !existing.has(t.id)));
+      total.value = res.total;
+      page.value = next;
+    } catch (e: any) {
+      error.value = e.message || '加载更多失败';
+    } finally {
+      loadingMore.value = false;
     }
   }
 
@@ -125,6 +156,7 @@ export const useTaskStore = defineStore('task', () => {
       }
       if (!isCompletedView) {
         tasks.value.unshift(newTask);
+        total.value += 1;
       }
       await projectStore.loadCounts();
       return newTask;
@@ -180,6 +212,7 @@ export const useTaskStore = defineStore('task', () => {
     
     const task = tasks.value[idx];
     tasks.value.splice(idx, 1); // Optimistic remove
+    total.value = Math.max(0, total.value - 1);
     lastDeletedTask.value = task;
     
     try {
@@ -214,8 +247,12 @@ export const useTaskStore = defineStore('task', () => {
   return {
     tasks,
     loading,
+    loadingMore,
     error,
     lastDeletedTask,
+    page,
+    total,
+    hasMore,
     dateRange,
     currentDateRangeLabel,
     setDateRange,
@@ -226,6 +263,7 @@ export const useTaskStore = defineStore('task', () => {
     setCompletedSortBy,
     toggleCompletedSortDesc,
     loadTasks,
+    loadMore,
     quickAdd,
     updateStatus,
     updateDetails,

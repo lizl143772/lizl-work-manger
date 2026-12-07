@@ -22,14 +22,16 @@
 |---|---|
 | 前端 | Vue 3（`<script setup lang="ts">` SFC）+ TypeScript + Vite + Pinia + Tailwind CSS 4 + Vditor + marked + lucide-vue-next |
 | 桌面端 | Tauri 2（含 `tauri-plugin-shell`、`tauri-plugin-dialog`） |
-| 后端 | Rust（独立 crate `todo-core`，2021 edition） |
+| 后端 | Rust（独立 crate `todo-core`，2021 edition；含同步/发布领域服务与禅道 CLI 适配器） |
+| 应用 MCP | `wm-mcp`（JSON-RPC / Streamable HTTP / 工具）+ `work-manager-mcp`（stdio 桥，不打开数据库） |
 | 数据库 | SQLite（rusqlite 0.31 bundled，WAL 模式，外键开启，busy_timeout 5000ms） |
-| 包管理 | pnpm（pnpm-workspace，`apps/*`）+ Cargo workspace（`crates/todo-core`、`src-tauri`） |
+| 包管理 | pnpm（pnpm-workspace，`apps/*`）+ Cargo workspace（`crates/todo-core`、`crates/wm-mcp`、`crates/work-manager-mcp`、`src-tauri`） |
 
 ## 仓库结构
 
 ```
-├── Cargo.toml               # Cargo workspace 根（members: crates/todo-core, src-tauri）
+├── Cargo.toml               # Cargo workspace 根（members: crates/todo-core, crates/wm-mcp,
+│                            # crates/work-manager-mcp, src-tauri）
 ├── package.json             # pnpm 根，脚本: dev/build/tauri（均指向 tauri CLI）
 ├── pnpm-workspace.yaml      # packages: apps/*（含一条占位性质的 allowBuilds 配置）
 ├── apps/desktop/            # Vue 3 前端（package name: "desktop"）
@@ -38,25 +40,33 @@
 │       ├── components/      # Sidebar, TaskList, TaskItem, QuickInput, MiniMode, TitleBar,
 │       │                    # GlobalOverlays, CalendarView, TrashView, StatsView, SettingsView,
 │       │                    # PasswordView, PasswordEditDialog, SubtaskSection, TaskTimeModal,
-│       │                    # TaskDetailDrawer, DateRangePicker（HelloWorld.vue 为脚手架遗留）
+│       │                    # TaskDetailDrawer, DateRangePicker, SyncView, PublishTaskDialog,
+│       │                    # IntegrationSettings, McpSettings（HelloWorld.vue 为脚手架遗留）
 │       ├── stores/          # Pinia：taskStore.ts, projectStore.ts, uiStore.ts, settingsStore.ts,
-│       │                    # passwordStore.ts, subtaskStore.ts
+│       │                    # passwordStore.ts, subtaskStore.ts, integrationStore.ts
 │       ├── lib/             # api.ts（Tauri invoke 封装）、window.ts（置顶/小窗模式）、duration.ts（耗时格式化）
-│       └── types/           # task.ts（与 Rust models/task.rs 对应）、password.ts（与 Rust models/password.rs 对应）
+│       └── types/           # task.ts（与 Rust models/task.rs 对应）、password.ts、integration.ts
 │                            # + 日期范围/排序等前端常量
 ├── crates/todo-core/        # Rust 核心库（无 Tauri 依赖，可独立实例化 Database）
 │   └── src/
 │       ├── lib.rs           # 公共导出
-│       ├── error.rs         # TodoError（thiserror）：DatabaseError/ValidationError/NotFound/Conflict
-│       ├── models/          # task.rs（Task/TaskQuery/DailyActivity/TaskStats 等）, project.rs, password.rs
+│       ├── error.rs         # TodoError：DatabaseError/ValidationError/NotFound/Conflict/StaleRevision
+│       ├── models/          # task.rs, project.rs, password.rs, integration.rs（站点/同步/发布 DTO）
+│       ├── integrations/    # ZenTaoAdapter 端口 + CliZenTaoAdapter（固定 argv）+ fake 适配器
+│       ├── services/        # WorkManagerService：数据空间快照、同步、发布、游标
 │       └── storage/
-│           ├── db.rs        # Database 结构体，封装所有 SQL 操作
-│           └── schema.rs    # 版本化迁移（schema_migrations 表，当前 version 8）
+│           ├── db.rs        # Database 结构体，封装任务/项目/密码 SQL
+│           ├── integration.rs # 集成表：站点/范围/远端链接/快照/作业/outbox/操作
+│           └── schema.rs    # 版本化迁移（schema_migrations 表，当前 version 10）
+├── crates/wm-mcp/           # 应用 MCP：协议、工具定义、loopback HTTP（Bearer/Host/Origin）
+├── crates/work-manager-mcp/ # stdio 桥：读取 mcp.json 转发到 loopback，不打开 SQLite
 ├── src-tauri/               # Tauri 壳（package name: "lizl-work-manager"）
-│   ├── src/lib.rs           # run()：初始化 Database、注册命令；AppState { db: Mutex<Database>,
-│   │                        # db_path: Mutex<PathBuf>, startup_notice: Mutex<Option<String>> }
+│   ├── src/lib.rs           # run()：初始化 WorkManagerService + MCP loopback + 同步调度；
+│   │                        # AppState { service, startup_notice, mcp, mcp_shutdown }
 │   ├── src/config.rs        # 数据库位置配置：读写 app_config_dir/db_path.txt
-│   ├── src/commands/        # task_cmd.rs, project_cmd.rs, app_cmd.rs, password_cmd.rs（#[tauri::command] 薄封装）
+│   ├── src/mcp_settings.rs  # MCP 启停/写权限/token/端口：app_config_dir/mcp.json
+│   ├── src/commands/        # task_cmd, project_cmd, app_cmd, password_cmd,
+│   │                        # integration_cmd（集成/同步/发布/MCP 设置）
 │   ├── capabilities/default.json  # 主窗口权限（窗口控制、shell、dialog 等）
 │   └── tauri.conf.json      # 无边框窗口（decorations: false），1000x700（最小 800x600），
 │                            # identifier com.lizl.workmanager；打包只出 NSIS 安装包
@@ -92,12 +102,15 @@ cargo build
 ## 运行时架构
 
 - **进程模型**：Tauri 2 单进程模型 —— WebView 渲染前端，Rust 侧通过 `invoke` 命令处理业务。
-- **状态管理**：`AppState { db: Mutex<Database>, db_path: Mutex<PathBuf>, startup_notice: Mutex<Option<String>> }` 通过 `app.manage()` 注入，所有命令用 `state.db.lock().unwrap()` 串行访问 SQLite（单连接 + Mutex，不是连接池）。
+- **状态管理**：`AppState { service: Arc<WorkManagerService>, startup_notice, mcp, mcp_shutdown }`。页面命令、同步、发布与应用 MCP 共用同一个 Rust 领域服务；`WorkManagerService` 内部用 `Mutex<DataSpace { db, path, space_id, generation, schema_version }>` 保证一次读取拿到一致快照，网络调用（禅道 CLI）绝不持有该锁。
+- **数据空间与切库**：`set_db_path` 先打开新库再整体替换并递增 generation；在途同步/发布提交前复核 generation，不匹配返回 `DATA_SPACE_CHANGED`，不会把旧请求结果写进新库。
+- **应用 MCP**：Tauri setup 启动 `wm-mcp` 的 loopback Streamable HTTP（默认 127.0.0.1:47831，占用时回落），要求 Bearer token 并校验 Host/Origin；`work-manager-mcp` 是 stdio 桥，只转发到 loopback、不单独打开 SQLite。默认只读，写权限在本地设置明确授予并由服务端校验。MCP 配置（含 token）在 `app_config_dir/mcp.json`，不写日志、不在界面显示明文。
+- **同步调度**：setup 启动一个后台线程，启动 5 秒后补拉，之后按范围 `interval_minutes`（默认 5 分钟）轮询；失败指数退避（上限 30 分钟），同一时间只有一个同步作业。关闭应用后不保证同步。
 - **数据库路径**：可由用户在设置页自选，优先级为「用户选择 > 默认位置」。
   - 用户选择的路径持久化在应用配置目录的 `db_path.txt`（`src-tauri/src/config.rs` 管理），启动时读取；配置指向的文件已不存在时回落到默认位置，并在设置页提示。
   - 默认位置：开发（`debug_assertions`）为 `../data/tasks.dev.db`（相对 src-tauri 工作目录，即仓库根 `data/tasks.dev.db`）；发布为 `app_data_dir()/data/tasks.db`。
   - 切换是**运行期生效**的：`set_db_path` 先试开新库（打不开就报错、当前连接不动），成功后再写配置并替换 `AppState.db` 里的连接；前端拿到结果要整体重拉一遍数据。
-- **数据库迁移**：`storage/schema.rs` 用 `schema_migrations` 表做线性版本迁移（当前到 **version 9**：v2 attachments、v3 time_spent、v4 完成时间索引、v5 回收站索引、v6 started_at、v7 历史数据回填、v8 password_entries 表、v9 tasks.parent_id 子任务）。新增 schema 变更时追加一个 `if version < N { ... }` 块，不要修改已有块。
+- **数据库迁移**：`storage/schema.rs` 用 `schema_migrations` 表做线性版本迁移（当前到 **version 10**：v2 attachments、v3 time_spent、v4 完成时间索引、v5 回收站索引、v6 started_at、v7 历史数据回填、v8 password_entries 表、v9 tasks.parent_id 子任务、v10 禅道集成表 + tasks.revision/personal_note + data_space_meta）。新增 schema 变更时追加一个 `if version < N { ... }` 块，不要修改已有块。
 - **子任务（`tasks.parent_id`）**：子任务**复用 `tasks` 表**，靠自关联的 `parent_id` 区分（`ON DELETE CASCADE`），因此状态机、开始/完成时间与耗时口径全部与主任务同一套逻辑，不存在第二份实现。只允许一层嵌套（子任务不能再有子任务）。项目继承父任务；换项目时子任务跟着走。
   - **状态不联动**：子任务全部完成**不会**自动把主任务标记完成，只在卡片上给提示，由用户手动改主任务状态。
   - **不参与全局聚合**：任务列表、侧栏计数、日历、统计都只统计顶层任务（`parent_id IS NULL`），子任务是主任务的展开明细。
@@ -134,8 +147,10 @@ cargo build
 ## 测试
 
 - Rust 侧已有测试：`crates/todo-core/src/storage/db.rs` 末尾的 `#[cfg(test)]` 模块（`cargo test -p todo-core` 运行，`Database` 可独立于 Tauri 实例化），覆盖状态机耗时口径、列顺序契约、关键字过滤、null 清空语义，子任务的项目继承/独立计时、状态不联动、聚合排除、级联删除与恢复、禁止二级嵌套，以及密码条目的 CRUD 往返、搜索范围、分类聚合与字段规范化等。改动存储层逻辑时应同步更新/补充这里的测试。
+- 集成/同步/发布定向测试：`cargo test -p todo-core --test integration_flow`（临时库 + fake 适配器），覆盖分页去重、失败页不推进水位、重复页终止、状态/时间保留、取消不混为完成、切库在途隔离、重复发布与 unknown 不重发、本地删除/永久清理不复活、执行/历史范围过滤。禁止使用 dev 默认库或用户数据。
+- MCP 协议测试：`cargo test -p wm-mcp`（握手、tools/list、只读拒写、写权限、data_space_id、HTTP token/Host/Origin），`cargo test -p work-manager-mcp`（真实 HTTP 服务 + 真实 stdio 桥二进制的端到端协议、服务未启动时 APP_UNAVAILABLE）。
 - 前端尚未配置测试框架，不要擅自引入；无 CI 配置。
-- 验证改动的主要方式：`cargo test`（Rust）+ `pnpm --dir apps/desktop build`（前端类型检查与构建）+ `pnpm tauri dev` 手动验证。
+- 验证改动的主要方式：`cargo check --workspace` + `cargo test --workspace`（Rust）+ `pnpm --dir apps/desktop build`（前端类型检查与构建）+ `pnpm tauri dev` 手动验证。页面点击验收由用户判断。
 
 ## 安全注意事项
 

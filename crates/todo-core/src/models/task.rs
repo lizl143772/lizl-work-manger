@@ -25,7 +25,10 @@ impl std::str::FromStr for TaskStatus {
             "todo" => Ok(TaskStatus::Todo),
             "in_progress" => Ok(TaskStatus::InProgress),
             "completed" => Ok(TaskStatus::Completed),
-            _ => Err(crate::error::TodoError::ValidationError(format!("Invalid task status: {}", s))),
+            _ => Err(crate::error::TodoError::ValidationError(format!(
+                "Invalid task status: {}",
+                s
+            ))),
         }
     }
 }
@@ -50,6 +53,15 @@ pub struct Task {
     pub sort_order: i32,
     pub created_at: String,
     pub updated_at: String,
+    /// 本地乐观并发版本号：任何写操作都会 +1。
+    #[serde(default)]
+    pub revision: i64,
+    /// 个人备注：与禅道正文分开保存，同步不会覆盖。
+    #[serde(default)]
+    pub personal_note: Option<String>,
+    /// 已关联的禅道远端身份（列表/详情徽标用）。未关联时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<crate::models::integration::RemoteLinkInfo>,
 }
 
 /// 区分「键没传」与「显式传了 null」：serde 默认会把两者都收成 `None`，
@@ -59,7 +71,9 @@ pub struct Task {
 ///
 /// 密码模块（`models/password.rs`）的可空字段沿用同一套语义，
 /// 因此这里是 `pub(crate)`，全 crate 只有这一份实现。
-pub(crate) fn de_nullable<'de, D, T>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
+pub(crate) fn de_nullable<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -67,7 +81,7 @@ where
     Ok(Some(Option::<T>::deserialize(deserializer)?))
 }
 
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Deserialize, serde::Serialize, Default)]
 pub struct TaskUpdateInput {
     pub title: Option<String>,
     #[serde(default, deserialize_with = "de_nullable")]
@@ -83,6 +97,12 @@ pub struct TaskUpdateInput {
     pub started_at: Option<Option<String>>,
     #[serde(default, deserialize_with = "de_nullable")]
     pub time_spent: Option<Option<i32>>,
+    /// 个人备注（与远端正文分开；显式 null 表示清空）。
+    #[serde(default, deserialize_with = "de_nullable")]
+    pub personal_note: Option<Option<String>>,
+    /// 乐观并发：传入时必须与当前 revision 一致，否则返回 STALE_REVISION。
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +136,12 @@ pub struct TaskQuery {
     pub sort_desc: Option<bool>,
     pub page: Option<u32>,
     pub page_size: Option<u32>,
+    /// 包含已软删除任务（MCP 默认 false；页面视图始终 false）。
+    pub include_deleted: Option<bool>,
+    /// 只看某个禅道站点关联的任务。
+    pub site_id: Option<String>,
+    /// 只看某个远端原始状态（wait/doing/done/pause/cancel/closed...）。
+    pub remote_state: Option<String>,
 }
 
 /// 日历格内缩略展示用的一条任务摘要（不含正文与附件）

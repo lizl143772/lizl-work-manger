@@ -1,6 +1,12 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { Task, Project, TaskPage, TaskCountsSummary, CreateTaskInput, TaskQuery, CreateProjectInput, UpdateProjectInput, TaskStatus, TaskUpdateInput, DailyActivity, TaskStats, AppInfo } from '../types/task';
 import type { PasswordEntry, PasswordPage, PasswordCategory, CreatePasswordInput, UpdatePasswordInput, PasswordQuery } from '../types/password';
+import type {
+  BindRemoteTaskInput, BindRemoteTaskResult, CliProbe, ExecutionInfo, IntegrationConfig,
+  IntegrationSiteInput, McpStatus, OperationInfo, PreparePublishInput, PublishInput,
+  PublishPreview, PublishResult, ServiceAppInfo, SiteConfig, SyncInput, SyncOutcome, SyncStatus,
+  ZenTaoContext,
+} from '../types/integration';
 
 export const api = {
   // Tasks
@@ -8,6 +14,8 @@ export const api = {
   /** 子任务；parentId 传空表示取全部子任务（前端在本地按主任务分组） */
   listSubtasks: (parentId?: string | null) =>
     invoke<Task[]>('list_subtasks', { parentId: parentId ?? null }),
+  /** 任务全量详情（含正文与附件；列表只返回摘要） */
+  getTask: (taskId: string) => invoke<Task>('get_task', { taskId }),
   createTask: (input: CreateTaskInput) => invoke<Task>('create_task', { input }),
   updateTaskStatus: (taskId: string, status: TaskStatus) => invoke<Task>('update_task_status', { taskId, status }),
   updateTaskPriority: (taskId: string, priority: number) => invoke<Task>('update_task_priority', { taskId, priority }),
@@ -53,4 +61,39 @@ export const api = {
     invoke<PasswordEntry>('update_password', { passwordId, input }),
   deletePassword: (passwordId: string) => invoke<void>('delete_password', { passwordId }),
   listPasswordCategories: () => invoke<PasswordCategory[]>('list_password_categories'),
+
+  // 禅道集成
+  getIntegrationConfig: () => invoke<IntegrationConfig>('get_integration_config'),
+  probeZentaoCli: () => invoke<CliProbe>('probe_zentao_cli'),
+  createIntegrationSite: (input: IntegrationSiteInput) =>
+    invoke<SiteConfig>('create_integration_site', { input }),
+  updateIntegrationSite: (siteId: string, input: IntegrationSiteInput) =>
+    invoke<SiteConfig>('update_integration_site', { siteId, input }),
+  deleteIntegrationSite: (siteId: string) => invoke<void>('delete_integration_site', { siteId }),
+  listZentaoExecutions: (siteId: string) =>
+    invoke<ExecutionInfo[]>('list_zentao_executions', { siteId }),
+  getZentaoContext: (siteId: string, executionId: number) =>
+    invoke<ZenTaoContext>('get_zentao_context', { siteId, executionId }),
+
+  // 同步
+  runSync: (input: SyncInput) => invoke<SyncOutcome>('run_sync', { input }),
+  getSyncStatus: () => invoke<SyncStatus>('get_sync_status'),
+
+  // 发布
+  preparePublish: (input: PreparePublishInput) =>
+    invoke<PublishPreview>('prepare_publish', { input }),
+  publishTask: (input: PublishInput) => invoke<PublishResult>('publish_task', { input }),
+  bindRemoteTask: (input: BindRemoteTaskInput) =>
+    invoke<BindRemoteTaskResult>('bind_remote_task', { input }),
+  listOperations: (limit = 50) => invoke<OperationInfo[]>('list_operations', { limit }),
+  getOperation: (operationId: string) =>
+    invoke<OperationInfo | null>('get_operation', { operationId }),
+  getServiceAppInfo: () => invoke<ServiceAppInfo>('get_service_app_info'),
+
+  // MCP
+  getMcpStatus: () => invoke<McpStatus>('get_mcp_status'),
+  setMcpConfig: (enabled: boolean, allowWrite: boolean) =>
+    invoke<McpStatus>('set_mcp_config', { enabled, allowWrite }),
+  /** 用系统浏览器打开 http/https 链接（禅道任务页） */
+  openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),
 };

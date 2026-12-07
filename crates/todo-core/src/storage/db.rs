@@ -1,18 +1,18 @@
-use rusqlite::{Connection, OpenFlags, params, Row};
-use std::path::Path;
 use chrono::{Duration, Utc};
-use uuid::Uuid;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
+use std::path::Path;
 use std::str::FromStr;
+use uuid::Uuid;
 
-use crate::error::{TodoError, Result};
-use crate::models::project::{Project, CreateProjectInput, UpdateProjectInput, TaskCountsSummary};
-use crate::models::task::{
-    Task, TaskStatus, CreateTaskInput, TaskQuery, TaskPage, DailyActivity, ActivityItem,
-    BreakdownBucket, TaskStats,
-};
+use crate::error::{Result, TodoError};
 use crate::models::password::{
-    PasswordEntry, CreatePasswordInput, UpdatePasswordInput, PasswordQuery, PasswordPage,
-    PasswordCategory,
+    CreatePasswordInput, PasswordCategory, PasswordEntry, PasswordPage, PasswordQuery,
+    UpdatePasswordInput,
+};
+use crate::models::project::{CreateProjectInput, Project, TaskCountsSummary, UpdateProjectInput};
+use crate::models::task::{
+    ActivityItem, BreakdownBucket, CreateTaskInput, DailyActivity, Task, TaskPage, TaskQuery,
+    TaskStats, TaskStatus,
 };
 use crate::storage::schema;
 
@@ -22,10 +22,10 @@ const CALENDAR_ITEMS_PER_DAY: usize = 10;
 
 /// 任务行的标准列清单。`map_task` 依赖这个顺序，新增字段时**只改这里**，
 /// 并把 `map_task` 的索引对应上，避免散落各处的 SELECT 漏列。
-const TASK_COLUMNS: &str = "id, project_id, parent_id, title, description, status, priority, due_date, completed_at, started_at, deleted_at, attachments, time_spent, sort_order, created_at, updated_at";
+const TASK_COLUMNS: &str = "id, project_id, parent_id, title, description, status, priority, due_date, completed_at, started_at, deleted_at, attachments, time_spent, sort_order, created_at, updated_at, revision, personal_note";
 
-/// 回收站用：附件是粘贴图片的 base64，可能几百 KB，列表不展示图片就不取它
-const TASK_COLUMNS_WITHOUT_ATTACHMENTS: &str = "id, project_id, parent_id, title, description, status, priority, due_date, completed_at, started_at, deleted_at, NULL AS attachments, time_spent, sort_order, created_at, updated_at";
+/// 回收站/列表用：附件是粘贴图片的 base64，可能几百 KB，列表不展示图片就不取它
+const TASK_COLUMNS_WITHOUT_ATTACHMENTS: &str = "id, project_id, parent_id, title, description, status, priority, due_date, completed_at, started_at, deleted_at, NULL AS attachments, time_spent, sort_order, created_at, updated_at, revision, personal_note";
 
 /// 顶层任务（不含子任务）的过滤条件。
 ///
@@ -35,7 +35,8 @@ const TOP_LEVEL_FILTER: &str = "parent_id IS NULL";
 
 /// 密码行的标准列清单。`map_password` 依赖这个顺序，新增字段时**只改这里**，
 /// 并把 `map_password` 的索引对应上。
-const PASSWORD_COLUMNS: &str = "id, name, username, password, category, note, url, created_at, updated_at";
+const PASSWORD_COLUMNS: &str =
+    "id, name, username, password, category, note, url, created_at, updated_at";
 
 /// 密码记录的最大长度限制（与 schema 里的 CHECK 约束保持一致）。
 const PASSWORD_NAME_MAX: usize = 200;
@@ -127,7 +128,7 @@ fn normalize_optional_note(raw: Option<String>) -> Option<String> {
 }
 
 pub struct Database {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl Database {
@@ -138,25 +139,28 @@ impl Database {
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_URI,
         )?;
-        
+
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
 
         schema::migrate(&mut conn)?;
-        
+
         let mut db = Self { conn };
         db.init_default_projects()?;
-        
+        db.init_data_space_meta()?;
+
         Ok(db)
     }
 
     fn init_default_projects(&mut self) -> Result<()> {
-        let count: i32 = self.conn.query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))?;
+        let count: i32 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))?;
 
         if count == 0 {
             let now = Utc::now().to_rfc3339();
-            
+
             let inbox_id = Uuid::new_v4().to_string();
             self.conn.execute(
                 "INSERT INTO projects (id, name, color, icon, is_default, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -179,7 +183,11 @@ impl Database {
     }
 
     pub fn get_default_project_id(&self) -> Result<String> {
-        self.conn.query_row("SELECT id FROM projects WHERE is_default = 1", [], |row| row.get(0)).map_err(|e| e.into())
+        self.conn
+            .query_row("SELECT id FROM projects WHERE is_default = 1", [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| e.into())
     }
 
     fn map_project(row: &Row) -> rusqlite::Result<Project> {
@@ -204,28 +212,32 @@ impl Database {
 
         let iter = stmt.query_map(params![include_archived], Self::map_project)?;
         let mut projects = Vec::new();
-        for proj in iter { projects.push(proj?); }
+        for proj in iter {
+            projects.push(proj?);
+        }
         Ok(projects)
     }
-    
+
     pub fn create_project(&self, input: CreateProjectInput) -> Result<Project> {
         let name = input.name.trim().to_string();
         if name.is_empty() || name.len() > 50 {
-            return Err(TodoError::ValidationError("Project name must be 1-50 characters".into()));
+            return Err(TodoError::ValidationError(
+                "Project name must be 1-50 characters".into(),
+            ));
         }
 
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
-        
+
         self.conn.execute(
             "INSERT INTO projects (id, name, color, icon, is_default, is_archived, sort_order, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, 0, 0, 0, ?5, ?6)",
             params![
-                id, 
-                name, 
-                input.color.unwrap_or_else(|| "#3b82f6".into()), 
+                id,
+                name,
+                input.color.unwrap_or_else(|| "#3b82f6".into()),
                 input.icon.unwrap_or_else(|| "folder".into()),
-                now, 
+                now,
                 now
             ],
         ).map_err(|e| match e {
@@ -257,9 +269,11 @@ impl Database {
 
         let name = input.name.unwrap_or(proj.name).trim().to_string();
         if name.is_empty() || name.len() > 50 {
-            return Err(TodoError::ValidationError("Project name must be 1-50 characters".into()));
+            return Err(TodoError::ValidationError(
+                "Project name must be 1-50 characters".into(),
+            ));
         }
-        
+
         let color = input.color.unwrap_or(proj.color);
         let icon = input.icon.unwrap_or(proj.icon);
         let sort_order = input.sort_order.unwrap_or(proj.sort_order);
@@ -278,9 +292,12 @@ impl Database {
         if proj.is_default {
             return Err(TodoError::ValidationError("Cannot archive inbox".into()));
         }
-        
+
         let now = Utc::now().to_rfc3339();
-        self.conn.execute("UPDATE projects SET is_archived = 1, updated_at = ?1 WHERE id = ?2", params![now, id])?;
+        self.conn.execute(
+            "UPDATE projects SET is_archived = 1, updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
         self.get_project(id)
     }
 
@@ -292,7 +309,10 @@ impl Database {
         let default_id = self.get_default_project_id()?;
         let tx = self.conn.transaction()?;
         let now = Utc::now().to_rfc3339();
-        tx.execute("UPDATE tasks SET project_id = ?1, updated_at = ?2 WHERE project_id = ?3", params![default_id, now, id])?;
+        tx.execute(
+            "UPDATE tasks SET project_id = ?1, updated_at = ?2 WHERE project_id = ?3",
+            params![default_id, now, id],
+        )?;
         tx.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
         tx.commit()?;
         Ok(())
@@ -317,18 +337,28 @@ impl Database {
             sort_order: row.get(13)?,
             created_at: row.get(14)?,
             updated_at: row.get(15)?,
+            revision: row.get(16)?,
+            personal_note: row.get(17)?,
+            remote: None,
         })
     }
 
     pub fn get_task(&self, id: &str) -> Result<Task> {
-        self.conn.query_row(
-            &format!("SELECT {} FROM tasks WHERE id = ?1", TASK_COLUMNS),
-            params![id],
-            Self::map_task,
-        ).map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => TodoError::NotFound(format!("Task {} not found", id)),
-            _ => e.into()
-        })
+        let mut task = self
+            .conn
+            .query_row(
+                &format!("SELECT {} FROM tasks WHERE id = ?1", TASK_COLUMNS),
+                params![id],
+                Self::map_task,
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    TodoError::NotFound(format!("Task {} not found", id))
+                }
+                _ => e.into(),
+            })?;
+        self.attach_remote_info(std::slice::from_mut(&mut task));
+        Ok(task)
     }
 
     fn map_password(row: &Row) -> rusqlite::Result<PasswordEntry> {
@@ -348,7 +378,9 @@ impl Database {
     pub fn create_task(&self, input: CreateTaskInput) -> Result<Task> {
         let title = input.title.trim().to_string();
         if title.is_empty() || title.len() > 500 {
-            return Err(TodoError::ValidationError("Title must be 1-500 characters".into()));
+            return Err(TodoError::ValidationError(
+                "Title must be 1-500 characters".into(),
+            ));
         }
 
         // 传了 parent_id 就是子任务：项目继承父任务，且只允许一层嵌套
@@ -397,7 +429,11 @@ impl Database {
         let now_dt = Utc::now();
         let now = now_dt.to_rfc3339();
 
-        let completed_at = if status == TaskStatus::Completed { Some(now.clone()) } else { None };
+        let completed_at = if status == TaskStatus::Completed {
+            Some(now.clone())
+        } else {
+            None
+        };
 
         // 实际开始时间：
         // - 首次进入「进行中」时打点（已有值就保留，避免来回切换把起点冲掉）
@@ -420,7 +456,7 @@ impl Database {
         };
 
         self.conn.execute(
-            "UPDATE tasks SET status = ?1, completed_at = ?2, started_at = ?3, time_spent = ?4, updated_at = ?5 WHERE id = ?6",
+            "UPDATE tasks SET status = ?1, completed_at = ?2, started_at = ?3, time_spent = ?4, updated_at = ?5, revision = revision + 1 WHERE id = ?6",
             params![status_str, completed_at, started_at, time_spent, now, id],
         )?;
         self.get_task(id)
@@ -431,33 +467,71 @@ impl Database {
             return Err(TodoError::ValidationError("Priority must be 0-3".into()));
         }
         let now = Utc::now().to_rfc3339();
-        self.conn.execute("UPDATE tasks SET priority = ?1, updated_at = ?2 WHERE id = ?3", params![priority, now, id])?;
+        self.conn.execute("UPDATE tasks SET priority = ?1, updated_at = ?2, revision = revision + 1 WHERE id = ?3", params![priority, now, id])?;
         self.get_task(id)
     }
 
-    pub fn update_task_details(&self, id: &str, input: crate::models::task::TaskUpdateInput) -> Result<Task> {
+    pub fn update_task_details(
+        &self,
+        id: &str,
+        input: crate::models::task::TaskUpdateInput,
+    ) -> Result<Task> {
         let task = self.get_task(id)?;
-        
+
+        // 乐观并发：调用方带了 expected_revision 就必须与当前值一致。
+        if let Some(expected) = input.expected_revision {
+            if expected != task.revision {
+                return Err(TodoError::StaleRevision(format!(
+                    "任务 revision 已从 {} 变为 {}，请刷新后重试",
+                    expected, task.revision
+                )));
+            }
+        }
+
         let now = Utc::now().to_rfc3339();
-        
+
         let title = input.title.unwrap_or(task.title);
         let title = title.trim();
         if title.is_empty() || title.len() > 500 {
-            return Err(TodoError::ValidationError("Title must be 1-500 characters".into()));
+            return Err(TodoError::ValidationError(
+                "Title must be 1-500 characters".into(),
+            ));
         }
 
         // 外层 Some = 前端显式传了值（Some(None) 即传了 null，表示清空）；
         // 外层 None = 键没传，保留旧值。
-        let description = match input.description { Some(v) => v, None => task.description };
-        let attachments = match input.attachments { Some(v) => v, None => task.attachments };
-        let due_date = match input.due_date { Some(v) => v, None => task.due_date };
-        let completed_at = match input.completed_at { Some(v) => v, None => task.completed_at };
-        let started_at = match input.started_at { Some(v) => v, None => task.started_at };
-        let time_spent = match input.time_spent { Some(v) => v, None => task.time_spent };
+        let description = match input.description {
+            Some(v) => v,
+            None => task.description,
+        };
+        let attachments = match input.attachments {
+            Some(v) => v,
+            None => task.attachments,
+        };
+        let due_date = match input.due_date {
+            Some(v) => v,
+            None => task.due_date,
+        };
+        let completed_at = match input.completed_at {
+            Some(v) => v,
+            None => task.completed_at,
+        };
+        let started_at = match input.started_at {
+            Some(v) => v,
+            None => task.started_at,
+        };
+        let time_spent = match input.time_spent {
+            Some(v) => v,
+            None => task.time_spent,
+        };
+        let personal_note = match input.personal_note {
+            Some(v) => v,
+            None => task.personal_note,
+        };
 
         self.conn.execute(
-            "UPDATE tasks SET title = ?1, description = ?2, attachments = ?3, due_date = ?4, completed_at = ?5, started_at = ?6, time_spent = ?7, updated_at = ?8 WHERE id = ?9",
-            params![title, description, attachments, due_date, completed_at, started_at, time_spent, now, id]
+            "UPDATE tasks SET title = ?1, description = ?2, attachments = ?3, due_date = ?4, completed_at = ?5, started_at = ?6, time_spent = ?7, personal_note = ?8, updated_at = ?9, revision = revision + 1 WHERE id = ?10",
+            params![title, description, attachments, due_date, completed_at, started_at, time_spent, personal_note, now, id]
         )?;
         self.get_task(id)
     }
@@ -465,13 +539,15 @@ impl Database {
     pub fn move_task(&self, id: &str, project_id: &str) -> Result<Task> {
         let proj = self.get_project(project_id)?;
         if proj.is_archived {
-            return Err(TodoError::ValidationError("Cannot move task to archived project".into()));
+            return Err(TodoError::ValidationError(
+                "Cannot move task to archived project".into(),
+            ));
         }
         let now = Utc::now().to_rfc3339();
-        self.conn.execute("UPDATE tasks SET project_id = ?1, updated_at = ?2 WHERE id = ?3", params![project_id, now, id])?;
+        self.conn.execute("UPDATE tasks SET project_id = ?1, updated_at = ?2, revision = revision + 1 WHERE id = ?3", params![project_id, now, id])?;
         // 子任务跟着主任务走，否则会留在旧项目里变成孤儿
         self.conn.execute(
-            "UPDATE tasks SET project_id = ?1, updated_at = ?2 WHERE parent_id = ?3",
+            "UPDATE tasks SET project_id = ?1, updated_at = ?2, revision = revision + 1 WHERE parent_id = ?3",
             params![project_id, now, id],
         )?;
         self.get_task(id)
@@ -488,11 +564,15 @@ impl Database {
         let now = Utc::now().to_rfc3339();
 
         if task.parent_id.is_some() {
-            self.conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+            self.conn
+                .execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
             return Ok(task);
         }
 
-        self.conn.execute("UPDATE tasks SET deleted_at = ?1, updated_at = ?2 WHERE id = ?3", params![now, now, id])?;
+        self.conn.execute(
+            "UPDATE tasks SET deleted_at = ?1, updated_at = ?2 WHERE id = ?3",
+            params![now, now, id],
+        )?;
         self.conn.execute(
             "UPDATE tasks SET deleted_at = ?1, updated_at = ?2 WHERE parent_id = ?3 AND deleted_at IS NULL",
             params![now, now, id],
@@ -502,7 +582,10 @@ impl Database {
 
     pub fn restore_task(&self, id: &str) -> Result<Task> {
         let now = Utc::now().to_rfc3339();
-        self.conn.execute("UPDATE tasks SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2", params![now, id])?;
+        self.conn.execute(
+            "UPDATE tasks SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
         // 主任务恢复时，它的子任务也一起回来
         self.conn.execute(
             "UPDATE tasks SET deleted_at = NULL, updated_at = ?1 WHERE parent_id = ?2 AND deleted_at IS NOT NULL",
@@ -510,17 +593,24 @@ impl Database {
         )?;
         self.get_task(id)
     }
-    
+
     pub fn list_tasks(&self, query: TaskQuery) -> Result<TaskPage> {
+        // 列表只取摘要列：附件是 base64 大字段，详情抽屉按需再取。
+        let include_deleted = query.include_deleted.unwrap_or(false);
+        let deleted_cond = if include_deleted {
+            "1=1"
+        } else {
+            "deleted_at IS NULL"
+        };
         let mut sql = format!(
-            "SELECT {} FROM tasks WHERE deleted_at IS NULL AND {}",
-            TASK_COLUMNS, TOP_LEVEL_FILTER
+            "SELECT {} FROM tasks WHERE {} AND {}",
+            TASK_COLUMNS_WITHOUT_ATTACHMENTS, deleted_cond, TOP_LEVEL_FILTER
         );
         let mut count_sql = format!(
-            "SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL AND {}",
-            TOP_LEVEL_FILTER
+            "SELECT COUNT(*) FROM tasks WHERE {} AND {}",
+            deleted_cond, TOP_LEVEL_FILTER
         );
-        
+
         if let Some(pid) = query.project_id {
             let p = format!("'{}'", pid);
             sql.push_str(&format!(" AND project_id = {}", p));
@@ -529,7 +619,11 @@ impl Database {
 
         if let Some(statuses) = query.statuses {
             if !statuses.is_empty() {
-                let status_list = statuses.iter().map(|s| format!("'{}'", s.to_string())).collect::<Vec<_>>().join(",");
+                let status_list = statuses
+                    .iter()
+                    .map(|s| format!("'{}'", s.to_string()))
+                    .collect::<Vec<_>>()
+                    .join(",");
                 sql.push_str(&format!(" AND status IN ({})", status_list));
                 count_sql.push_str(&format!(" AND status IN ({})", status_list));
             }
@@ -573,6 +667,30 @@ impl Database {
         // 标题关键字过滤（与回收站列表共用同一实现）
         push_keyword_filter(&mut sql, &mut count_sql, query.keyword);
 
+        // 站点 / 远端状态过滤：走 EXISTS，避免 JOIN 造成重复行。
+        if let Some(site_id) = query.site_id.as_deref() {
+            if !site_id.trim().is_empty() {
+                let sid = site_id.trim().replace('\'', "''");
+                let cond = format!(
+                    " AND EXISTS (SELECT 1 FROM remote_links rl WHERE rl.local_task_id = tasks.id AND rl.site_id = '{}')",
+                    sid
+                );
+                sql.push_str(&cond);
+                count_sql.push_str(&cond);
+            }
+        }
+        if let Some(state) = query.remote_state.as_deref() {
+            if !state.trim().is_empty() {
+                let st = state.trim().replace('\'', "''");
+                let cond = format!(
+                    " AND EXISTS (SELECT 1 FROM remote_links rl2 WHERE rl2.local_task_id = tasks.id AND rl2.remote_state = '{}')",
+                    st
+                );
+                sql.push_str(&cond);
+                count_sql.push_str(&cond);
+            }
+        }
+
         // 排序：指定了时间字段就按它排，否则用默认排序（未完成优先 + 优先级 + 录入时间）。
         // 列名走白名单，绝不拼接原始输入。
         let sort_col = match query.sort_by.as_deref() {
@@ -585,16 +703,20 @@ impl Database {
 
         match sort_col {
             Some(col) => {
-                let dir = if query.sort_desc.unwrap_or(true) { "DESC" } else { "ASC" };
+                let dir = if query.sort_desc.unwrap_or(true) {
+                    "DESC"
+                } else {
+                    "ASC"
+                };
                 // 该字段为 NULL 的一律沉底，避免没填时间的任务占满列表顶部；
-                // 末尾再用 created_at 兜底，保证同值时顺序稳定。
+                // 末尾用 created_at + id 兜底，保证同值时顺序稳定，分页游标可复核。
                 sql.push_str(&format!(
-                    " ORDER BY ({} IS NULL) ASC, {} {}, created_at DESC",
+                    " ORDER BY ({} IS NULL) ASC, {} {}, created_at DESC, id DESC",
                     col, col, dir
                 ));
             }
             None => {
-                sql.push_str(" ORDER BY CASE WHEN status = 'completed' THEN 1 ELSE 0 END ASC, priority DESC, sort_order ASC, created_at DESC");
+                sql.push_str(" ORDER BY CASE WHEN status = 'completed' THEN 1 ELSE 0 END ASC, priority DESC, sort_order ASC, created_at DESC, id DESC");
             }
         }
 
@@ -608,11 +730,19 @@ impl Database {
 
         let mut stmt = self.conn.prepare(&sql)?;
         let iter = stmt.query_map([], Self::map_task)?;
-        
+
         let mut items = Vec::new();
-        for task in iter { items.push(task?); }
-        
-        Ok(TaskPage { items, total, page, page_size })
+        for task in iter {
+            items.push(task?);
+        }
+        self.attach_remote_info(&mut items);
+
+        Ok(TaskPage {
+            items,
+            total,
+            page,
+            page_size,
+        })
     }
 
     /// 列出子任务。
@@ -647,17 +777,17 @@ impl Database {
 
     pub fn get_task_counts(&self) -> Result<TaskCountsSummary> {
         let inbox_id = self.get_default_project_id()?;
-        
+
         let mut stmt = self.conn.prepare(
             "SELECT project_id, COUNT(*) FROM tasks WHERE deleted_at IS NULL AND status != 'completed' AND parent_id IS NULL GROUP BY project_id"
         )?;
-        
+
         let iter = stmt.query_map([], |row| {
             let pid: String = row.get(0)?;
             let count: u64 = row.get(1)?;
             Ok((pid, count))
         })?;
-        
+
         let mut projects = std::collections::HashMap::new();
         let mut inbox = 0;
 
@@ -731,7 +861,8 @@ impl Database {
         })?;
 
         // BTreeMap 保证返回结果按日期升序
-        let mut map: std::collections::BTreeMap<String, DailyActivity> = std::collections::BTreeMap::new();
+        let mut map: std::collections::BTreeMap<String, DailyActivity> =
+            std::collections::BTreeMap::new();
 
         for row in rows {
             let (date, kind, title, project_id, minutes) = row?;
@@ -748,7 +879,9 @@ impl Database {
                 entry.completed_count += 1;
                 entry.completed_minutes += minutes;
                 if entry.completed_items.len() < CALENDAR_ITEMS_PER_DAY {
-                    entry.completed_items.push(ActivityItem { title, project_id });
+                    entry
+                        .completed_items
+                        .push(ActivityItem { title, project_id });
                 }
             } else {
                 entry.created_count += 1;
@@ -818,6 +951,27 @@ impl Database {
     /// 条件里带 `deleted_at IS NOT NULL`：只允许清理回收站里的任务，
     /// 防止绕过软删除直接把在用数据抹掉。
     pub fn purge_task(&self, id: &str) -> Result<()> {
+        // 永久清理前把远端链接标成 ignored：同步再看到这个远端 ID 时不复活本地任务。
+        // 先确认任务确实在回收站里，避免对在用任务产生任何副作用。
+        let in_trash: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END FROM tasks WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if in_trash != Some(1) {
+            return Err(TodoError::NotFound(format!(
+                "Task {} not found in trash",
+                id
+            )));
+        }
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE remote_links SET availability = 'ignored', ignored_at = ?1, updated_at = ?1 WHERE local_task_id = ?2",
+            params![now, id],
+        )?;
         let affected = self.conn.execute(
             "DELETE FROM tasks WHERE id = ?1 AND deleted_at IS NOT NULL",
             params![id],
@@ -833,6 +987,12 @@ impl Database {
 
     /// 清空回收站，返回删除条数
     pub fn purge_deleted_tasks(&self) -> Result<u64> {
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE remote_links SET availability = 'ignored', ignored_at = ?1, updated_at = ?1
+             WHERE local_task_id IN (SELECT id FROM tasks WHERE deleted_at IS NOT NULL)",
+            params![now],
+        )?;
         let affected = self
             .conn
             .execute("DELETE FROM tasks WHERE deleted_at IS NOT NULL", [])?;
@@ -846,6 +1006,12 @@ impl Database {
             return Ok(0);
         }
         let cutoff = (Utc::now() - Duration::days(retention_days)).to_rfc3339();
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "UPDATE remote_links SET availability = 'ignored', ignored_at = ?1, updated_at = ?1
+             WHERE local_task_id IN (SELECT id FROM tasks WHERE deleted_at IS NOT NULL AND deleted_at < ?2)",
+            params![now, cutoff],
+        )?;
         let affected = self.conn.execute(
             "DELETE FROM tasks WHERE deleted_at IS NOT NULL AND deleted_at < ?1",
             params![cutoff],
@@ -908,9 +1074,7 @@ impl Database {
              WHERE deleted_at IS NULL AND status != 'completed' AND parent_id IS NULL
              GROUP BY priority ORDER BY priority DESC",
         )?;
-        let iter = stmt.query_map([], |row| {
-            Ok((row.get::<_, u8>(0)?, row.get::<_, u64>(1)?))
-        })?;
+        let iter = stmt.query_map([], |row| Ok((row.get::<_, u8>(0)?, row.get::<_, u64>(1)?)))?;
         let mut by_priority = Vec::new();
         for row in iter {
             let (priority, count) = row?;
@@ -953,7 +1117,10 @@ impl Database {
     pub fn get_password(&self, id: &str) -> Result<PasswordEntry> {
         self.conn
             .query_row(
-                &format!("SELECT {} FROM password_entries WHERE id = ?1", PASSWORD_COLUMNS),
+                &format!(
+                    "SELECT {} FROM password_entries WHERE id = ?1",
+                    PASSWORD_COLUMNS
+                ),
                 params![id],
                 Self::map_password,
             )
@@ -1027,10 +1194,7 @@ impl Database {
         )?;
 
         let mut stmt = self.conn.prepare(&sql)?;
-        let iter = stmt.query_map(
-            rusqlite::params_from_iter(binds.iter()),
-            Self::map_password,
-        )?;
+        let iter = stmt.query_map(rusqlite::params_from_iter(binds.iter()), Self::map_password)?;
 
         let mut items = Vec::new();
         for entry in iter {
@@ -1153,7 +1317,9 @@ mod tests {
     use chrono::{Duration, Utc};
 
     fn at(iso: &str) -> chrono::DateTime<Utc> {
-        chrono::DateTime::parse_from_rfc3339(iso).unwrap().with_timezone(&Utc)
+        chrono::DateTime::parse_from_rfc3339(iso)
+            .unwrap()
+            .with_timezone(&Utc)
     }
 
     /// 建一个临时库（会跑真实迁移与默认项目初始化），返回库与文件路径
@@ -1188,15 +1354,24 @@ mod tests {
     fn rounds_to_nearest_minute() {
         let done = at("2026-09-11T02:00:00+00:00");
         // 10 秒 → 0 分钟；31 秒 → 1 分钟
-        assert_eq!(compute_time_spent(Some("2026-09-11T01:59:50+00:00"), done), Some(0));
-        assert_eq!(compute_time_spent(Some("2026-09-11T01:59:29+00:00"), done), Some(1));
+        assert_eq!(
+            compute_time_spent(Some("2026-09-11T01:59:50+00:00"), done),
+            Some(0)
+        );
+        assert_eq!(
+            compute_time_spent(Some("2026-09-11T01:59:29+00:00"), done),
+            Some(1)
+        );
     }
 
     #[test]
     fn clamps_negative_to_zero() {
         let done = at("2026-09-11T02:00:00+00:00");
         // 预定时间在完成之后，提前完成不应产生负耗时
-        assert_eq!(compute_time_spent(Some("2026-09-11T05:00:00+00:00"), done), Some(0));
+        assert_eq!(
+            compute_time_spent(Some("2026-09-11T05:00:00+00:00"), done),
+            Some(0)
+        );
     }
 
     #[test]
@@ -1246,7 +1421,7 @@ mod tests {
                 project_id: None,
                 description: None,
                 priority: None,
-parent_id: None,
+                parent_id: None,
             })
             .expect("create task");
 
@@ -1296,7 +1471,7 @@ parent_id: None,
                 project_id: None,
                 description: None,
                 priority: None,
-parent_id: None,
+                parent_id: None,
             })
             .expect("create task");
 
@@ -1311,6 +1486,7 @@ parent_id: None,
                 completed_at: None,
                 started_at: None,
                 time_spent: None,
+                ..Default::default()
             },
         )
         .expect("set due date");
@@ -1345,7 +1521,7 @@ parent_id: None,
                 project_id: None,
                 description: None,
                 priority: None,
-parent_id: None,
+                parent_id: None,
             })
             .expect("create task");
 
@@ -1361,6 +1537,7 @@ parent_id: None,
                     completed_at: None,
                     started_at: Some(Some(manual.clone())),
                     time_spent: None,
+                    ..Default::default()
                 },
             )
             .expect("correct started_at");
@@ -1382,7 +1559,7 @@ parent_id: None,
                 project_id: None,
                 description: None,
                 priority: None,
-parent_id: None,
+                parent_id: None,
             })
             .expect("create task");
 
@@ -1428,7 +1605,7 @@ parent_id: None,
                 project_id: None,
                 description: None,
                 priority: None,
-parent_id: None,
+                parent_id: None,
             })
             .expect("create task");
 
@@ -1442,6 +1619,7 @@ parent_id: None,
                 completed_at: None,
                 started_at: None,
                 time_spent: Some(Some(42)),
+                ..Default::default()
             },
         )
         .expect("set time spent");
@@ -1470,7 +1648,7 @@ parent_id: None,
                 project_id: None,
                 description: None,
                 priority: None,
-parent_id: None,
+                parent_id: None,
             })
             .expect("create task");
 
@@ -1484,6 +1662,7 @@ parent_id: None,
                 completed_at: Some(Some("2026-09-11T02:00:00+00:00".into())),
                 started_at: Some(Some("2026-09-11T01:30:00+00:00".into())),
                 time_spent: Some(Some(30)),
+                ..Default::default()
             },
         )
         .expect("fill all fields");
@@ -1504,7 +1683,9 @@ parent_id: None,
             .expect("task should appear in list_tasks");
 
         db.delete_task(&task.id).expect("soft delete");
-        let trash = db.list_deleted_tasks(None, 1, 10).expect("list_deleted_tasks");
+        let trash = db
+            .list_deleted_tasks(None, 1, 10)
+            .expect("list_deleted_tasks");
         let via_trash = trash
             .items
             .iter()
@@ -1519,7 +1700,10 @@ parent_id: None,
             assert_eq!(t.started_at.as_deref(), Some("2026-09-11T01:30:00+00:00"));
             assert_eq!(t.time_spent, Some(30));
             assert!(!t.created_at.is_empty(), "created_at 不应被读到隔壁列");
-            assert!(t.updated_at.starts_with("2026-"), "updated_at 不应被读到隔壁列");
+            assert!(
+                t.updated_at.starts_with("2026-"),
+                "updated_at 不应被读到隔壁列"
+            );
             assert!(t.project_id.len() > 10, "project_id 不应被读到隔壁列");
         }
 
@@ -1537,14 +1721,15 @@ parent_id: None,
         let (db, path) = temp_db("search_sort");
 
         // 三条已完成任务，完成时间依次更近
-        for (title, minutes_ago) in [("写周报", 90i64), ("改接口超时", 60), ("写周报终稿", 30)] {
+        for (title, minutes_ago) in [("写周报", 90i64), ("改接口超时", 60), ("写周报终稿", 30)]
+        {
             let task = db
                 .create_task(CreateTaskInput {
                     title: title.into(),
                     project_id: None,
                     description: None,
                     priority: None,
-parent_id: None,
+                    parent_id: None,
                 })
                 .expect("create task");
             // 先走状态机置为已完成，再回头把时间改成期望值
@@ -1570,7 +1755,7 @@ parent_id: None,
             project_id: None,
             description: None,
             priority: None,
-parent_id: None,
+            parent_id: None,
         })
         .expect("create todo");
 
@@ -1624,7 +1809,9 @@ parent_id: None,
         });
         assert_eq!(fallback.len(), 4, "非法排序字段应回落到默认排序");
         assert_eq!(
-            db.list_tasks(TaskQuery::default()).expect("db still alive").total,
+            db.list_tasks(TaskQuery::default())
+                .expect("db still alive")
+                .total,
             4,
             "tasks 表应完好无损"
         );
@@ -1779,7 +1966,10 @@ parent_id: None,
             })
             .expect("list passwords");
         assert_eq!(work.total, 2, "「工作」分类应有 2 条");
-        assert!(work.items.iter().all(|i| i.category.as_deref() == Some("工作")));
+        assert!(work
+            .items
+            .iter()
+            .all(|i| i.category.as_deref() == Some("工作")));
 
         // 空串 = 未分类
         let uncategorized = db
@@ -1965,8 +2155,8 @@ parent_id: None,
 
         assert_eq!(
             db.schema_version().expect("schema version"),
-            9,
-            "schema 版本应升到 9"
+            10,
+            "schema 版本应升到 10（追加禅道集成迁移）"
         );
 
         let columns: i64 = db
@@ -2035,7 +2225,10 @@ parent_id: None,
         let started = db
             .update_task_status(&sub.id, TaskStatus::InProgress)
             .expect("start subtask");
-        assert!(started.started_at.is_some(), "子任务进入进行中应记录开始时间");
+        assert!(
+            started.started_at.is_some(),
+            "子任务进入进行中应记录开始时间"
+        );
 
         let done = db
             .update_task_status(&sub.id, TaskStatus::Completed)
@@ -2050,7 +2243,10 @@ parent_id: None,
             TaskStatus::Todo,
             "子任务全部完成也不该自动改父任务状态"
         );
-        assert!(parent_now.completed_at.is_none(), "父任务不应被自动标记完成");
+        assert!(
+            parent_now.completed_at.is_none(),
+            "父任务不应被自动标记完成"
+        );
 
         drop(db);
         cleanup(&path);
@@ -2066,9 +2262,7 @@ parent_id: None,
         add_subtask(&db, &parent, "子任务二");
 
         // 任务列表只返回顶层任务
-        let page = db
-            .list_tasks(TaskQuery::default())
-            .expect("list tasks");
+        let page = db.list_tasks(TaskQuery::default()).expect("list tasks");
         assert_eq!(page.total, 1, "列表不应包含子任务");
         assert_eq!(page.items[0].id, parent.id);
 
@@ -2103,16 +2297,12 @@ parent_id: None,
         db.delete_task(&parent.id).expect("delete parent");
 
         // 回收站只展示顶层任务
-        let trash = db
-            .list_deleted_tasks(None, 1, 0)
-            .expect("list deleted");
+        let trash = db.list_deleted_tasks(None, 1, 0).expect("list deleted");
         assert_eq!(trash.total, 1, "回收站只应有主任务");
         assert_eq!(trash.items[0].id, parent.id);
 
         // 子任务被连带软删除，对外不可见
-        let visible = db
-            .list_subtasks(None)
-            .expect("list subtasks");
+        let visible = db.list_subtasks(None).expect("list subtasks");
         assert!(visible.is_empty(), "主任务删除后子任务不应再出现");
         let sub_after = db.get_task(&sub.id).expect("get subtask");
         assert!(sub_after.deleted_at.is_some(), "子任务应被连带软删除");
@@ -2218,10 +2408,7 @@ parent_id: None,
         db.move_task(&parent.id, &other.id).expect("move parent");
 
         let sub_after = db.get_task(&sub.id).expect("get subtask");
-        assert_eq!(
-            sub_after.project_id, other.id,
-            "子任务应跟着主任务换项目"
-        );
+        assert_eq!(sub_after.project_id, other.id, "子任务应跟着主任务换项目");
 
         drop(db);
         cleanup(&path);

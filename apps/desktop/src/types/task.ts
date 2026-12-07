@@ -1,3 +1,5 @@
+import type { RemoteLinkInfo } from './integration';
+
 export type TaskStatus = 'todo' | 'in_progress' | 'completed';
 
 export interface Task {
@@ -19,6 +21,12 @@ export interface Task {
   sort_order: number;
   created_at: string;
   updated_at: string;
+  /** 本地乐观并发版本号 */
+  revision: number;
+  /** 个人备注（与禅道正文分开） */
+  personal_note: string | null;
+  /** 已关联的禅道远端身份 */
+  remote?: RemoteLinkInfo | null;
 }
 
 export interface TaskUpdateInput {
@@ -30,6 +38,10 @@ export interface TaskUpdateInput {
   /** 允许手动修正实际开始时间 */
   started_at?: string | null;
   time_spent?: number | null;
+  /** 个人备注 */
+  personal_note?: string | null;
+  /** 乐观并发：传入时必须与当前 revision 一致 */
+  expected_revision?: number;
 }
 
 export interface Project {

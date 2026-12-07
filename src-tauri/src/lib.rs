@@ -1,23 +1,39 @@
 pub mod commands;
 pub mod config;
+pub mod mcp_settings;
 
-use tauri::Manager;
-use std::sync::Mutex;
-use todo_core::Database;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tauri::{Emitter, Manager, RunEvent};
+use todo_core::integrations::zentao::CliZenTaoAdapter;
+use todo_core::{McpRuntimeConfig, SyncInput, WorkManagerService};
+use wm_mcp::McpHandler;
+
+pub struct McpRuntimeState {
+    pub enabled: Arc<AtomicBool>,
+    pub allow_write: Arc<AtomicBool>,
+    /// 只保存在本机，不通过命令返回明文。
+    pub token: String,
+    /// 实际监听的 (端口, URL)；端口被占用时会回落到临时端口。
+    pub endpoint: Mutex<(u16, String)>,
+    pub config_path: Option<PathBuf>,
+}
 
 pub struct AppState {
-    pub db: Mutex<Database>,
-    /// 当前数据库文件路径，可在设置页切换
-    pub db_path: Mutex<PathBuf>,
+    pub service: Arc<WorkManagerService>,
     /// 启动时的提示信息（例如配置指向的库已不存在、回落到默认位置）
     pub startup_notice: Mutex<Option<String>>,
+    pub mcp: Arc<McpRuntimeState>,
+    pub mcp_shutdown: Arc<AtomicBool>,
 }
 
 /// 默认数据库位置。
 ///
-/// - 开发版固定用仓库里的 `data/tasks.dev.db`，边开发边用真实数据
+/// - 开发版固定用仓库里的 `data/tasks.dev.db`
 /// - 发布版放在应用数据目录下的 `data/tasks.db`
 #[cfg_attr(debug_assertions, allow(unused_variables))]
 pub fn default_db_path(app: &tauri::AppHandle) -> PathBuf {
@@ -38,9 +54,6 @@ pub fn default_db_path(app: &tauri::AppHandle) -> PathBuf {
 }
 
 /// 启动时使用的数据库路径：用户配置的优先，其次默认位置。
-///
-/// 配置指向的文件已经不存在时回落到默认位置 —— 与其让用户对着一个空库
-/// 以为数据丢了，不如先用默认库并把这件事在设置页里说清楚。
 fn resolve_db_path(app: &tauri::AppHandle) -> (PathBuf, Option<String>) {
     if let Some(configured) = config::load_db_path(app) {
         if configured.exists() {
@@ -69,17 +82,82 @@ pub fn run() {
                 fs::create_dir_all(parent).unwrap_or(());
             }
 
-            let db = Database::new(&db_path).expect("Failed to initialize database");
+            let adapter = Arc::new(CliZenTaoAdapter::new());
+            let service = Arc::new(
+                WorkManagerService::open(&db_path, adapter)
+                    .expect("Failed to initialize work manager service"),
+            );
+
+            // 后台同步 / MCP 写入后通知页面刷新受影响视图。
+            let handle = app.handle().clone();
+            service.set_change_listener(Arc::new(move |reason| {
+                let _ = handle.emit("wm:data-changed", reason.to_string());
+            }));
+
+            let mcp_cfg = mcp_settings::load_or_create(app.handle());
+            let mcp_state = Arc::new(McpRuntimeState {
+                enabled: Arc::new(AtomicBool::new(mcp_cfg.enabled)),
+                allow_write: Arc::new(AtomicBool::new(mcp_cfg.allow_write)),
+                token: mcp_cfg.token.clone(),
+                endpoint: Mutex::new((mcp_cfg.port, mcp_cfg.url.clone())),
+                config_path: mcp_settings::config_file(app.handle()),
+            });
+
+            service.set_mcp_config(McpRuntimeConfig {
+                enabled: mcp_cfg.enabled,
+                allow_write: mcp_cfg.allow_write,
+                url: Some(mcp_cfg.url.clone()),
+                token_configured: true,
+            });
+
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let handler = Arc::new(McpHandler::new(service.clone()));
+            match wm_mcp::http::start(
+                handler,
+                mcp_cfg.token.clone(),
+                mcp_state.enabled.clone(),
+                shutdown.clone(),
+                mcp_cfg.port,
+            ) {
+                Ok((port, _join)) => {
+                    let url = format!("http://127.0.0.1:{}/mcp", port);
+                    *mcp_state.endpoint.lock().unwrap() = (port, url.clone());
+                    let updated = mcp_settings::McpFileConfig {
+                        enabled: mcp_cfg.enabled,
+                        allow_write: mcp_cfg.allow_write,
+                        token: mcp_cfg.token.clone(),
+                        port,
+                        url: url.clone(),
+                    };
+                    let _ = mcp_settings::save(app.handle(), &updated);
+                    service.set_mcp_config(McpRuntimeConfig {
+                        enabled: mcp_cfg.enabled,
+                        allow_write: mcp_cfg.allow_write,
+                        url: Some(url),
+                        token_configured: true,
+                    });
+                }
+                Err(e) => {
+                    eprintln!("[wm-mcp] 无法启动 loopback MCP：{e}");
+                }
+            }
+
+            // 应用运行时每 5 分钟（可配置）同步一次；失败退避；单作业。
+            let scheduler_service = service.clone();
+            std::thread::spawn(move || run_sync_scheduler(scheduler_service));
+
             app.manage(AppState {
-                db: Mutex::new(db),
-                db_path: Mutex::new(db_path),
+                service,
                 startup_notice: Mutex::new(notice),
+                mcp: mcp_state,
+                mcp_shutdown: shutdown,
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::task_cmd::list_tasks,
             commands::task_cmd::list_subtasks,
+            commands::task_cmd::get_task,
             commands::task_cmd::create_task,
             commands::task_cmd::update_task_status,
             commands::task_cmd::update_task_priority,
@@ -107,7 +185,90 @@ pub fn run() {
             commands::app_cmd::get_app_info,
             commands::app_cmd::set_db_path,
             commands::app_cmd::reset_db_path,
+            commands::integration_cmd::get_integration_config,
+            commands::integration_cmd::probe_zentao_cli,
+            commands::integration_cmd::create_integration_site,
+            commands::integration_cmd::update_integration_site,
+            commands::integration_cmd::delete_integration_site,
+            commands::integration_cmd::list_zentao_executions,
+            commands::integration_cmd::get_zentao_context,
+            commands::integration_cmd::run_sync,
+            commands::integration_cmd::get_sync_status,
+            commands::integration_cmd::prepare_publish,
+            commands::integration_cmd::publish_task,
+            commands::integration_cmd::bind_remote_task,
+            commands::integration_cmd::list_operations,
+            commands::integration_cmd::get_operation,
+            commands::integration_cmd::get_service_app_info,
+            commands::integration_cmd::get_mcp_status,
+            commands::integration_cmd::set_mcp_config,
+            commands::integration_cmd::open_external_url,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if let RunEvent::Exit = event {
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.mcp_shutdown.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+}
+
+/// 运行期同步调度：启动 5 秒后补拉一次，之后按范围间隔（默认 5 分钟）轮询；
+/// 失败指数退避（上限 30 分钟），单作业由服务层保证。
+fn run_sync_scheduler(service: Arc<WorkManagerService>) {
+    std::thread::sleep(Duration::from_secs(5));
+    let mut failures: u32 = 0;
+    loop {
+        let status = service.sync_status();
+        let Some(scope) = status.scope.clone() else {
+            // 尚未配置站点/范围：稍后再看，不让线程空转。
+            std::thread::sleep(Duration::from_secs(60));
+            continue;
+        };
+        if !scope.enabled {
+            std::thread::sleep(Duration::from_secs(60));
+            continue;
+        }
+        let base = Duration::from_secs((scope.interval_minutes.max(1) as u64) * 60);
+        let outcome = service.sync_now(SyncInput {
+            site_id: None,
+            scope_id: Some(scope.id.clone()),
+            mode: Some("full".into()),
+        });
+        match outcome {
+            Ok(o) if o.state == "succeeded" => {
+                failures = 0;
+                std::thread::sleep(base);
+            }
+            Ok(_) => {
+                failures = failures.saturating_add(1);
+                std::thread::sleep(backoff(base, failures));
+            }
+            Err(e) if e.code == "VALIDATION_ERROR" || e.code == "NOT_FOUND" => {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            Err(e) if e.code == "SYNC_IN_PROGRESS" => {
+                // 手动同步正在进行：不把它算作失败退避。
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            Err(_) => {
+                failures = failures.saturating_add(1);
+                std::thread::sleep(backoff(base, failures));
+            }
+        }
+    }
+}
+
+fn backoff(base: Duration, failures: u32) -> Duration {
+    let multiplier = 1u64 << failures.min(4);
+    let secs = (base.as_secs() * multiplier).min(1800).max(30);
+    // +/- 20% 抖动，避免多实例同时重试。
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0) as u64;
+    let jitter = secs * (nanos % 41) / 100; // 0..=40%
+    Duration::from_secs(secs + jitter)
 }

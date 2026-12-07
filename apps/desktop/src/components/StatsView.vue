@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue';
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
 import { api } from '../lib/api';
 import { useUiStore } from '../stores/uiStore';
 import { useSettingsStore } from '../stores/settingsStore';
@@ -48,7 +48,11 @@ async function load() {
   }
 }
 
-onMounted(load);
+onMounted(() => {
+  load();
+  window.addEventListener('wm:data-version', load);
+});
+onBeforeUnmount(() => window.removeEventListener('wm:data-version', load));
 
 // ---------- 概览 ----------
 

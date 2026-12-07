@@ -63,7 +63,8 @@
 |---|---|
 | 前端 | Vue 3 + TypeScript + Vite + Pinia + Tailwind CSS 4 + Vditor |
 | 桌面端 | Tauri 2 |
-| 后端 | Rust（独立 crate `todo-core`） |
+| 后端 | Rust（独立 crate `todo-core`，含同步/发布领域服务） |
+| 应用 MCP | Rust crate `wm-mcp`（JSON-RPC / Streamable HTTP）+ `work-manager-mcp`（stdio 桥） |
 | 数据库 | SQLite（rusqlite，WAL 模式） |
 
 ## 项目结构
@@ -71,10 +72,12 @@
 ```
 ├── apps/desktop/        # Vue 3 前端
 │   └── src/
-│       ├── components/  # 侧栏、任务卡片、列表、小窗、标题栏等
-│       ├── stores/      # Pinia 状态（任务、项目、UI、设置）
+│       ├── components/  # 侧栏、任务卡片、列表、小窗、同步中心、发布对话框等
+│       ├── stores/      # Pinia 状态（任务、项目、UI、设置、集成）
 │       └── lib/         # Tauri API 封装、窗口控制、耗时格式化
-├── crates/todo-core/    # Rust 核心逻辑（模型、SQLite 存储）
+├── crates/todo-core/    # Rust 核心：模型、SQLite 存储、同步/发布领域服务、禅道 CLI 适配器
+├── crates/wm-mcp/       # 应用 MCP：协议、工具、loopback HTTP
+├── crates/work-manager-mcp/ # MCP stdio 桥（不打开数据库）
 ├── src-tauri/           # Tauri 壳（命令、窗口配置、权限）
 └── data/                # SQLite 数据文件
 ```
@@ -91,11 +94,102 @@ pnpm tauri dev
 # 仅前端构建
 pnpm --dir apps/desktop build
 
-# 打包发布
-pnpm tauri build
+# Rust 检查与定向测试
+cargo check --workspace
+cargo test -p todo-core --test integration_flow
+cargo test -p wm-mcp
+cargo test -p work-manager-mcp
 ```
 
 > 注意：修改 `tauri.conf.json` 或 `capabilities/` 权限文件后，需要完全重启 `pnpm tauri dev` 才会生效。
+
+## 禅道同步与任务发布
+
+### 1. 安装并登录官方 CLI
+
+本应用通过本机已安装的官方 [zentao-cli](https://github.com/easysoft/zentao-cli) 访问禅道，不在应用内保存密码。
+
+```bash
+npm install -g zentao-cli
+zentao --version          # 本机验证为 0.4.4
+zentao login              # 按 CLI 提示登录；凭据由 CLI 自己管理
+zentao profile            # 可查看/切换已保存账号
+```
+
+应用会自动定位 npm 全局安装的 `node` + `zentao-cli/bin/zentao.js`（Windows 下不会用 cmd.exe 解释任务标题）。若安装位置特殊，可设置环境变量 `WM_ZENTAO_BIN` 指向 `zentao.js`、`zentao.exe` 或 `zentao.cmd`。
+
+### 2. 配置集成范围
+
+设置页「禅道集成」填写：
+
+- 站点名称与地址（展示/打开任务用）
+- CLI profile 引用（对应 `zentao --profile`，留空用默认账号）
+- 账号名（仅展示）
+- 同步执行范围：点「加载执行」多选，或手动填写执行 ID
+- 历史完成窗口（默认 90 天；未完成任务不设创建时间下限）
+- 轮询间隔（默认 5 分钟）
+
+点「测试 CLI」会离线探测版本与可用能力。站点版本、权限或自定义工作流不支持时，同步/发布会明确报错，不会静默绕过。
+
+### 3. 同步规则（重要）
+
+- 同步范围是「指定执行里指派给我」的顶层任务；默认 5 分钟轮询，只在应用运行期间发生。
+- 启动后 5 秒补拉一次；失败会指数退避（上限 30 分钟），同一时间只有一个同步作业。
+- 每轮完整分页扫描，按 `(站点, 任务, 远端编号)` 去重；分页失败不推进“最后成功”水位。
+- 原始状态、实际开始/完成时间、工时原值都会保留在远端快照里；**同步时刻不会被当成历史完成时间**。
+- 暂停投影为「进行中 + 暂停标记」；取消/关闭-取消/未知终结**不会**算作完成，也不会污染本地完成统计。
+- 远端列表里消失不代表删除；应用不会因此删除本地任务。本地删除只影响本地，**不会删除禅道任务**；已删除/永久清理的任务不会被下一轮同步复活。
+- 个人备注与远端正文分开保存，同步不会覆盖个人备注。
+
+### 4. 发布本地任务到禅道
+
+1. 在应用里创建本地草稿（离线可用）。
+2. 打开任务详情抽屉，点「发布到禅道」。
+3. 选择站点/执行，应用加载动态上下文（类型、成员、需求、模块与必填字段）。
+4. 补齐负责人、类型、需求、优先级、工时等，点「生成预览」。
+5. 确认预览后发布。应用会先写持久 outbox，再调用 CLI 创建，最后用 `task get` 核验并回填禅道编号和链接。
+
+结果不确定（超时、进程中断、创建成功但 GET 核验失败）时状态是 **unknown**：
+
+- 先到禅道核查是否已经创建；
+- 在任务详情「绑定已有」填入远端编号，应用会 GET 核验后再绑定，并把原操作接回；
+- **不要直接重复发布**。同 `idempotency_key` 会返回原 operation，不会再次创建；同 key 不同内容会报 `IDEMPOTENCY_CONFLICT`。
+- 应用不承诺服务端严格 exactly-once（CLI 未证明支持 Idempotency-Key）。
+
+### 5. 应用 MCP（AI 接入）
+
+应用自带一个本机 MCP，供 Orca 等 AI 客户端读写本地任务、查询同步状态并发起发布；它**不是**禅道原生 MCP 的替代，禅道原生 MCP 可用于补充只读查询。
+
+- 入口：Tauri 进程内唯一的 loopback Streamable HTTP（默认 `http://127.0.0.1:47831/mcp`，端口被占用会自动回落）。
+- stdio 桥：`work-manager-mcp` 读取应用写出的 `mcp.json` 并转发到 loopback；桥本身**不打开 SQLite**。
+- 鉴权：即使 localhost 也要求 Bearer token，并校验 Host/Origin；token 只保存在 `%APPDATA%\com.lizl.workmanager\mcp.json`，不在界面或日志显示明文。
+- 默认只读；写工具（创建/更新/发布/绑定/同步）必须在设置页「AI 接入」明确授予写权限，服务端每次调用还会校验。
+- 工具：`wm_app_info`、`wm_list_projects`、`wm_list_tasks`、`wm_get_task`、`wm_list_subtasks`、`wm_get_zentao_context`、`wm_prepare_publish`、`wm_publish_task`、`wm_bind_remote_task`、`wm_sync_now`、`wm_get_operation`、`wm_create_task`、`wm_update_task`。
+- 不暴露密码、任意 SQL、shell、任意路径工具；写操作全部走与页面相同的 Rust 领域服务。
+- 应用未启动时桥返回清晰的 `APP_UNAVAILABLE`；不会隐式启动应用窗口。
+
+Orca / 其他 MCP 客户端（stdio）示例：
+
+```json
+{
+  "mcpServers": {
+    "lizl-work-manager": {
+      "command": "work-manager-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+若 `work-manager-mcp` 不在 PATH，请填它的绝对路径（开发构建在 `target/debug/work-manager-mcp.exe`）。也可以直接连接 HTTP：`http://127.0.0.1:47831/mcp`，请求头 `Authorization: Bearer <mcp.json 中的 token>`。
+
+### 6. 失败恢复与已知限制
+
+- 同步失败：先看「禅道同步」同步中心的最后错误与分页进度；修复网络/权限后手动同步或等下一轮。失败页不会推进水位，恢复后会重新扫描。
+- 发布 unknown：按上面的「绑定已有」流程核查，不要盲目补发。
+- 切换数据库：进行中的旧请求会被拒绝（`DATA_SPACE_CHANGED`），不会写入新库；开发库（`data/tasks.dev.db`）与发布库分开。
+- 已知限制：本轮不包含双向状态流转、附件上传、复杂子任务树、跨机 OAuth、独立常驻后台。关闭应用或电脑休眠时没有实时同步；Orca 也没有禅道事件，不能承诺“禅道一变更就触发”。
+- 真实站点验证：本机 CLI 契约已按 0.4.4 离线 help 核实；实际服务器版本、权限、自定义字段与 idempotency 能力仍需要目标站点只读探测后再确认。
 
 ## 数据存储
 

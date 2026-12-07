@@ -1,0 +1,21 @@
+[package]
+name = "work-manager-mcp"
+version = "0.1.0"
+edition = "2021"
+description = "stdio bridge to the lizl work manager application MCP (does not open SQLite)"
+
+[lib]
+name = "work_manager_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "work-manager-mcp"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1.0"
+
+[dev-dependencies]
+wm-mcp = { path = "../wm-mcp" }
+todo-core = { path = "../todo-core" }
+serde_json = "1.0"

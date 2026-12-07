@@ -1,0 +1,948 @@
+//! 应用领域服务：页面（Tauri 命令）、同步、发布与应用 MCP 共用同一套
+//! 数据空间快照、任务仓储与禅道适配器。
+//!
+//! 关键约束：
+//! - `state: Mutex<DataSpace>` 同时持有 `Database + resolved_path + space_id +
+//!   generation + schema_version`，保证一次读取拿到一致快照；
+//! - 网络调用（CLI）绝不持有这个 Mutex；只在短事务里读写 SQLite；
+//! - 切库会替换整个 `DataSpace` 并递增 generation；在途请求提交结果前必须
+//!   复核 generation，不匹配就拒绝写入当前库。
+
+pub mod publish;
+pub mod sync;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::TodoError;
+use crate::integrations::{AdapterError, ZenTaoAdapter};
+use crate::models::integration::{
+    AppInfo, CliProbe, ExecutionInfo, IntegrationConfig, IntegrationSiteInput, IntegrationSummary,
+    PreparePublishInput, PublishInput, PublishPreview, PublishResult, SiteConfig, SyncOutcome,
+    SyncStatus, ZenTaoContext,
+};
+use crate::models::project::{Project, TaskCountsSummary};
+use crate::models::task::{Task, TaskPage, TaskQuery, TaskStats, TaskUpdateInput};
+use crate::storage::db::Database;
+
+use self::publish::{
+    bind_remote_task_impl, get_operation_impl, list_operations_impl, prepare_publish_impl,
+    publish_task_impl,
+};
+use self::sync::sync_now_impl;
+
+/// 领域服务错误：稳定 code + 可操作建议，供 Tauri 与 MCP 共用。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServiceError {
+    pub code: String,
+    pub message: String,
+    #[serde(default)]
+    pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
+}
+
+impl std::fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ServiceError {}
+
+impl ServiceError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            retryable: false,
+            retry_after: None,
+            operation_id: None,
+            next_action: None,
+        }
+    }
+
+    pub fn retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    pub fn operation(mut self, operation_id: impl Into<String>) -> Self {
+        self.operation_id = Some(operation_id.into());
+        self
+    }
+
+    pub fn next(mut self, next_action: impl Into<String>) -> Self {
+        self.next_action = Some(next_action.into());
+        self
+    }
+
+    pub fn validation(message: impl Into<String>) -> Self {
+        Self::new("VALIDATION_ERROR", message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new("NOT_FOUND", message)
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new("CONFLICT", message)
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new("FORBIDDEN", message)
+    }
+
+    pub fn app_unavailable(message: impl Into<String>) -> Self {
+        Self::new("APP_UNAVAILABLE", message)
+    }
+
+    pub fn data_space_changed(message: impl Into<String>) -> Self {
+        Self::new("DATA_SPACE_CHANGED", message)
+    }
+
+    pub fn stale_revision(message: impl Into<String>) -> Self {
+        Self::new("STALE_REVISION", message)
+    }
+
+    pub fn idempotency_conflict(message: impl Into<String>) -> Self {
+        Self::new("IDEMPOTENCY_CONFLICT", message)
+    }
+}
+
+impl From<TodoError> for ServiceError {
+    fn from(err: TodoError) -> Self {
+        match err {
+            TodoError::ValidationError(msg) => Self::new("VALIDATION_ERROR", msg),
+            TodoError::NotFound(msg) => Self::new("NOT_FOUND", msg),
+            TodoError::Conflict(msg) => Self::new("CONFLICT", msg),
+            TodoError::StaleRevision(msg) => Self::new("STALE_REVISION", msg),
+            TodoError::DatabaseError(e) => Self::new("STORAGE_ERROR", e.to_string()),
+        }
+    }
+}
+
+impl From<AdapterError> for ServiceError {
+    fn from(err: AdapterError) -> Self {
+        let code = if err.ambiguous {
+            "REMOTE_RESULT_UNKNOWN"
+        } else {
+            err.code.as_str()
+        };
+        let mut out = Self::new(code, err.message).retryable(err.retryable);
+        if err.ambiguous {
+            out = out.next("verify_operation");
+        }
+        out
+    }
+}
+
+pub type ServiceResult<T> = std::result::Result<T, ServiceError>;
+
+/// 一致的数据空间快照。克隆后可用于在途请求的 generation 复核。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DataSpaceSnapshot {
+    pub space_id: String,
+    pub generation: u64,
+    pub path: PathBuf,
+    pub schema_version: i32,
+}
+
+impl DataSpaceSnapshot {
+    /// 不向 MCP 暴露完整私人路径。
+    pub fn file_name(&self) -> Option<String> {
+        self.path
+            .file_name()
+            .map(|v| v.to_string_lossy().to_string())
+    }
+}
+
+pub(crate) struct DataSpace {
+    db: Database,
+    path: PathBuf,
+    space_id: String,
+    generation: u64,
+    schema_version: i32,
+}
+
+impl DataSpace {
+    fn snapshot(&self) -> DataSpaceSnapshot {
+        DataSpaceSnapshot {
+            space_id: self.space_id.clone(),
+            generation: self.generation,
+            path: self.path.clone(),
+            schema_version: self.schema_version,
+        }
+    }
+}
+
+/// MCP 运行时状态（启停、写权限、连接地址）。写权限由本地设置明确授予，
+/// 服务端每次工具调用都检查。
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct McpRuntimeConfig {
+    pub enabled: bool,
+    pub allow_write: bool,
+    pub url: Option<String>,
+    pub token_configured: bool,
+}
+
+/// 上传给页面的同步/集成附加信息。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServiceAppInfo {
+    pub app_mode: String,
+    pub data_space_id: String,
+    pub generation: u64,
+    pub db_path: String,
+    pub schema_version: i32,
+    pub version: String,
+    pub sync: SyncStatus,
+    pub integration: IntegrationSummary,
+    pub mcp: McpRuntimeConfig,
+}
+
+pub struct WorkManagerService {
+    state: Mutex<DataSpace>,
+    adapter: Arc<dyn ZenTaoAdapter>,
+    syncing: AtomicBool,
+    sync_status: Mutex<SyncStatus>,
+    change_listener: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    mcp_config: RwLock<McpRuntimeConfig>,
+    app_mode: String,
+}
+
+impl WorkManagerService {
+    pub fn open<P: AsRef<Path>>(path: P, adapter: Arc<dyn ZenTaoAdapter>) -> ServiceResult<Self> {
+        let path = path.as_ref().to_path_buf();
+        let state = Self::open_space(&path)?;
+        let service = Self {
+            state: Mutex::new(state),
+            adapter,
+            syncing: AtomicBool::new(false),
+            sync_status: Mutex::new(SyncStatus::default()),
+            change_listener: Mutex::new(None),
+            mcp_config: RwLock::new(McpRuntimeConfig::default()),
+            app_mode: if cfg!(debug_assertions) {
+                "development".into()
+            } else {
+                "release".into()
+            },
+        };
+        service.refresh_sync_status();
+        Ok(service)
+    }
+
+    fn open_space(path: &Path) -> ServiceResult<DataSpace> {
+        let db = Database::new(path)?;
+        // 打开旧库时恢复中断状态：不假装旧作业还在运行。
+        let _ = db.recover_interrupted_outbox();
+        let _ = db.recover_interrupted_jobs();
+        let space_id = db.data_space_id()?;
+        let generation = db.data_space_generation()?;
+        let schema_version = db.schema_version()?;
+        Ok(DataSpace {
+            db,
+            path: path.to_path_buf(),
+            space_id,
+            generation,
+            schema_version,
+        })
+    }
+
+    pub fn set_change_listener(&self, listener: Arc<dyn Fn(&str) + Send + Sync>) {
+        *self.change_listener.lock().unwrap() = Some(listener);
+    }
+
+    pub(crate) fn notify_changed(&self, reason: &str) {
+        let listener = self.change_listener.lock().unwrap().clone();
+        if let Some(listener) = listener {
+            listener(reason);
+        }
+    }
+
+    pub(crate) fn adapter(&self) -> &Arc<dyn ZenTaoAdapter> {
+        &self.adapter
+    }
+
+    // ---------- 数据空间 ----------
+
+    pub fn snapshot(&self) -> DataSpaceSnapshot {
+        self.state.lock().unwrap().snapshot()
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.state.lock().unwrap().path.clone()
+    }
+
+    /// 在持有数据空间锁的情况下执行一个短 DB 操作。闭包内不得发起网络请求。
+    pub fn with_db<T>(
+        &self,
+        f: impl FnOnce(&mut Database) -> std::result::Result<T, TodoError>,
+    ) -> ServiceResult<T> {
+        let mut guard = self.state.lock().unwrap();
+        Ok(f(&mut guard.db)?)
+    }
+
+    /// 切库：先打开新库（失败则保持原状态），再整体替换并递增 generation。
+    /// 旧数据库文件里未完成的运行期作业按“中断”恢复，不伪造完成。
+    pub fn switch_db(&self, path: impl AsRef<Path>) -> ServiceResult<DataSpaceSnapshot> {
+        let path = path.as_ref().to_path_buf();
+        let new_db = Database::new(&path)?;
+        let _ = new_db.recover_interrupted_outbox();
+        let _ = new_db.recover_interrupted_jobs();
+        let new_space_id = new_db.data_space_id()?;
+        let schema_version = new_db.schema_version()?;
+
+        let mut guard = self.state.lock().unwrap();
+        let generation = guard.generation + 1;
+        new_db.bump_data_space_generation(generation)?;
+        *guard = DataSpace {
+            db: new_db,
+            path,
+            space_id: new_space_id,
+            generation,
+            schema_version,
+        };
+        let snapshot = guard.snapshot();
+        drop(guard);
+        self.refresh_sync_status();
+        self.notify_changed("data-space");
+        Ok(snapshot)
+    }
+
+    /// 复核请求开始时的 generation；不匹配返回 DATA_SPACE_CHANGED。
+    pub fn check_snapshot(&self, snap: &DataSpaceSnapshot) -> ServiceResult<()> {
+        let guard = self.state.lock().unwrap();
+        if guard.space_id == snap.space_id && guard.generation == snap.generation {
+            Ok(())
+        } else {
+            Err(ServiceError::data_space_changed(
+                "数据空间已切换，旧请求不能再写入当前数据库",
+            ))
+        }
+    }
+
+    /// 把在途结果提交回原数据空间：若当前空间已切换，则按原路径重新打开旧库写入，
+    /// 绝不把旧请求结果写进新库。
+    pub(crate) fn with_original_space<T>(
+        &self,
+        snap: &DataSpaceSnapshot,
+        f: impl FnOnce(&mut Database) -> std::result::Result<T, TodoError>,
+    ) -> ServiceResult<T> {
+        let current_matches = {
+            let guard = self.state.lock().unwrap();
+            guard.space_id == snap.space_id && guard.generation == snap.generation
+        };
+        if current_matches {
+            return self.with_db(f);
+        }
+        let mut db = Database::new(&snap.path)?;
+        Ok(f(&mut db)?)
+    }
+
+    // ---------- MCP 运行时配置 ----------
+
+    pub fn mcp_config(&self) -> McpRuntimeConfig {
+        self.mcp_config.read().unwrap().clone()
+    }
+
+    pub fn set_mcp_config(&self, config: McpRuntimeConfig) {
+        *self.mcp_config.write().unwrap() = config;
+    }
+
+    // ---------- 应用信息 ----------
+
+    pub fn info(&self) -> ServiceResult<ServiceAppInfo> {
+        let guard = self.state.lock().unwrap();
+        let snap = guard.snapshot();
+        let integration = integration_summary(&guard.db)?;
+        let sync = sync_status_from_db(&guard.db)?;
+        drop(guard);
+        let mcp = self.mcp_config();
+        Ok(ServiceAppInfo {
+            app_mode: self.app_mode.clone(),
+            data_space_id: snap.space_id,
+            generation: snap.generation,
+            db_path: snap.path.to_string_lossy().to_string(),
+            schema_version: snap.schema_version,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            sync,
+            integration,
+            mcp,
+        })
+    }
+
+    /// MCP `wm_app_info`：不返回完整私人路径。
+    pub fn app_info_for_mcp(&self) -> ServiceResult<AppInfo> {
+        let guard = self.state.lock().unwrap();
+        let snap = guard.snapshot();
+        let integration = integration_summary(&guard.db)?;
+        let sync = sync_status_from_db(&guard.db)?;
+        let schema = guard.schema_version;
+        drop(guard);
+        let mcp = self.mcp_config();
+        let file_name = snap.file_name();
+        let mut capabilities = vec!["tasks:read".to_string()];
+        if mcp.allow_write {
+            capabilities.push("tasks:write_local".into());
+            capabilities.push("sync:run".into());
+            capabilities.push("zentao:publish".into());
+        }
+        Ok(AppInfo {
+            app_mode: self.app_mode.clone(),
+            data_space_id: snap.space_id,
+            generation: snap.generation,
+            schema_version: schema,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            db_file_name: file_name,
+            sync,
+            integration,
+            mcp_enabled: mcp.enabled,
+            allow_write: mcp.allow_write,
+            capabilities,
+        })
+    }
+
+    pub fn refresh_sync_status(&self) {
+        let status = self
+            .state
+            .lock()
+            .map(|guard| sync_status_from_db(&guard.db))
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+        let running = self.syncing.load(Ordering::SeqCst);
+        let mut guard = self.sync_status.lock().unwrap();
+        let previous = guard.clone();
+        *guard = SyncStatus {
+            running,
+            current_job_id: if running {
+                previous.current_job_id
+            } else {
+                None
+            },
+            last_outcome: previous.last_outcome,
+            ..status
+        };
+    }
+
+    pub fn sync_status(&self) -> SyncStatus {
+        let mut status = self.sync_status.lock().unwrap().clone();
+        status.running = self.syncing.load(Ordering::SeqCst);
+        status
+    }
+
+    // ---------- 页面读接口 ----------
+
+    pub fn list_projects(&self, include_archived: bool) -> ServiceResult<Vec<Project>> {
+        self.with_db(|db| db.list_projects(include_archived))
+    }
+
+    pub fn get_task_counts(&self) -> ServiceResult<TaskCountsSummary> {
+        self.with_db(|db| db.get_task_counts())
+    }
+
+    pub fn list_tasks(&self, query: TaskQuery) -> ServiceResult<TaskPage> {
+        self.with_db(|db| db.list_tasks(query))
+    }
+
+    pub fn get_task_full(&self, id: &str) -> ServiceResult<Task> {
+        self.with_db(|db| db.get_task(id))
+    }
+
+    /// MCP 默认不返回正文与附件；页面详情按需取全量。
+    pub fn get_task(&self, id: &str, include_description: bool) -> ServiceResult<Task> {
+        let mut task = self.with_db(|db| db.get_task(id))?;
+        if !include_description {
+            task.description = None;
+            task.attachments = None;
+        } else {
+            task.attachments = None;
+        }
+        Ok(task)
+    }
+
+    pub fn list_subtasks(
+        &self,
+        parent_id: Option<&str>,
+        page: u32,
+        page_size: u32,
+    ) -> ServiceResult<(Vec<Task>, u64)> {
+        let all = self.with_db(|db| db.list_subtasks(parent_id))?;
+        let total = all.len() as u64;
+        let page = page.max(1);
+        let size = page_size.clamp(1, 200);
+        let start = ((page - 1) * size) as usize;
+        let items = all.into_iter().skip(start).take(size as usize).collect();
+        Ok((items, total))
+    }
+
+    pub fn get_task_stats(&self) -> ServiceResult<TaskStats> {
+        self.with_db(|db| db.get_task_stats())
+    }
+
+    pub fn get_daily_activity(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> ServiceResult<Vec<crate::models::task::DailyActivity>> {
+        self.with_db(|db| db.get_daily_activity(from, to))
+    }
+
+    // ---------- 任务写接口（页面与 MCP 共用） ----------
+
+    /// 创建本地任务。MCP 可传 idempotency_key：同 key + 同 payload 返回原任务，
+    /// 同 key + 不同 payload 返回 IDEMPOTENCY_CONFLICT。
+    pub fn create_task(
+        &self,
+        input: crate::models::task::CreateTaskInput,
+        idempotency_key: Option<String>,
+    ) -> ServiceResult<Task> {
+        let snap = self.snapshot();
+        let guard = self.state.lock().unwrap();
+        if let Some(key) = idempotency_key.as_deref().filter(|k| !k.trim().is_empty()) {
+            let payload_hash = crate::storage::integration::publish_payload_hash(
+                &serde_json::to_value(&input).unwrap_or_default(),
+            );
+            if let Some((_scope, hash, entity_id)) =
+                guard.db.lookup_idempotency(&snap.space_id, key)?
+            {
+                if hash == payload_hash {
+                    let task = guard.db.get_task(&entity_id)?;
+                    return Ok(task);
+                }
+                return Err(ServiceError::idempotency_conflict(
+                    "idempotency_key 已用于不同的创建内容",
+                ));
+            }
+            let task = guard.db.create_task(input)?;
+            guard.db.insert_idempotency(
+                &snap.space_id,
+                key,
+                "task.create",
+                &payload_hash,
+                &task.id,
+            )?;
+            drop(guard);
+            self.notify_changed("task-create");
+            return Ok(task);
+        }
+        let task = guard.db.create_task(input)?;
+        drop(guard);
+        self.notify_changed("task-create");
+        Ok(task)
+    }
+
+    pub fn update_task(&self, id: &str, input: TaskUpdateInput) -> ServiceResult<Task> {
+        let task = self.with_db(|db| db.update_task_details(id, input))?;
+        self.notify_changed("task-update");
+        Ok(task)
+    }
+
+    /// 带本地幂等键的更新：同 key + 同 patch 返回当前任务，不同 patch 报冲突。
+    pub fn update_task_idempotent(
+        &self,
+        id: &str,
+        input: TaskUpdateInput,
+        idempotency_key: Option<String>,
+    ) -> ServiceResult<Task> {
+        let snap = self.snapshot();
+        let Some(key) = idempotency_key.filter(|k| !k.trim().is_empty()) else {
+            return self.update_task(id, input);
+        };
+        let guard = self.state_lock();
+        let payload_hash = crate::storage::integration::publish_payload_hash(
+            &serde_json::to_value(&input).unwrap_or_default(),
+        );
+        if let Some((_scope, hash, entity_id)) =
+            guard.db.lookup_idempotency(&snap.space_id, &key)?
+        {
+            if hash == payload_hash {
+                let task = guard.db.get_task(&entity_id)?;
+                return Ok(task);
+            }
+            return Err(ServiceError::idempotency_conflict(
+                "idempotency_key 已用于不同的更新内容",
+            ));
+        }
+        let task = guard.db.update_task_details(id, input)?;
+        guard.db.insert_idempotency(
+            &snap.space_id,
+            &key,
+            "task.update",
+            &payload_hash,
+            &task.id,
+        )?;
+        drop(guard);
+        self.notify_changed("task-update");
+        Ok(task)
+    }
+
+    pub fn update_task_status(
+        &self,
+        id: &str,
+        status: crate::models::task::TaskStatus,
+    ) -> ServiceResult<Task> {
+        let task = self.with_db(|db| db.update_task_status(id, status))?;
+        self.notify_changed("task-status");
+        Ok(task)
+    }
+
+    pub fn update_task_priority(&self, id: &str, priority: u8) -> ServiceResult<Task> {
+        let task = self.with_db(|db| db.update_task_priority(id, priority))?;
+        self.notify_changed("task-priority");
+        Ok(task)
+    }
+
+    pub fn move_task(&self, id: &str, project_id: &str) -> ServiceResult<Task> {
+        let task = self.with_db(|db| db.move_task(id, project_id))?;
+        self.notify_changed("task-move");
+        Ok(task)
+    }
+
+    pub fn delete_task(&self, id: &str) -> ServiceResult<Task> {
+        let task = self.with_db(|db| db.delete_task(id))?;
+        self.notify_changed("task-delete");
+        Ok(task)
+    }
+
+    pub fn restore_task(&self, id: &str) -> ServiceResult<Task> {
+        let task = self.with_db(|db| db.restore_task(id))?;
+        self.notify_changed("task-restore");
+        Ok(task)
+    }
+
+    pub fn purge_task(&self, id: &str) -> ServiceResult<()> {
+        self.with_db(|db| db.purge_task(id))?;
+        self.notify_changed("task-purge");
+        Ok(())
+    }
+
+    pub fn list_deleted_tasks(
+        &self,
+        keyword: Option<String>,
+        page: u32,
+        page_size: u32,
+    ) -> ServiceResult<TaskPage> {
+        self.with_db(|db| db.list_deleted_tasks(keyword, page, page_size))
+    }
+
+    pub fn purge_deleted_tasks(&self) -> ServiceResult<u64> {
+        let n = self.with_db(|db| db.purge_deleted_tasks())?;
+        self.notify_changed("task-purge-all");
+        Ok(n)
+    }
+
+    pub fn purge_expired_deleted_tasks(&self, retention_days: i64) -> ServiceResult<u64> {
+        let n = self.with_db(|db| db.purge_expired_deleted_tasks(retention_days))?;
+        if n > 0 {
+            self.notify_changed("task-purge-expired");
+        }
+        Ok(n)
+    }
+
+    // ---------- 集成设置 ----------
+
+    pub fn integration_config(&self) -> ServiceResult<IntegrationConfig> {
+        let guard = self.state.lock().unwrap();
+        let sites = guard.db.list_sites()?;
+        let scopes = guard.db.list_scopes()?;
+        let last_error = match scopes.first() {
+            Some(scope) => guard.db.get_last_error(&scope.id)?,
+            None => None,
+        };
+        Ok(IntegrationConfig {
+            sites,
+            scopes,
+            probe: None,
+            last_error,
+        })
+    }
+
+    pub fn probe_cli(&self) -> ServiceResult<CliProbe> {
+        let probe = self.adapter.probe()?;
+        // 把探测到的版本/能力写回站点配置（不涉及凭据）。
+        let guard = self.state.lock().unwrap();
+        for site in guard.db.list_sites()? {
+            let _ = guard.db.set_site_probe(
+                &site.id,
+                probe.version.as_deref(),
+                None,
+                &probe.capabilities,
+            );
+        }
+        Ok(probe)
+    }
+
+    pub fn create_site(&self, input: IntegrationSiteInput) -> ServiceResult<SiteConfig> {
+        validate_site_input(&input)?;
+        let site = self.with_db(|db| db.create_site(&input))?;
+        self.notify_changed("site-create");
+        Ok(site)
+    }
+
+    pub fn update_site(&self, id: &str, input: IntegrationSiteInput) -> ServiceResult<SiteConfig> {
+        validate_site_input(&input)?;
+        let site = self.with_db(|db| db.update_site(id, &input))?;
+        self.notify_changed("site-update");
+        Ok(site)
+    }
+
+    pub fn delete_site(&self, id: &str) -> ServiceResult<()> {
+        self.with_db(|db| db.delete_site(id))?;
+        self.notify_changed("site-delete");
+        Ok(())
+    }
+
+    pub fn list_executions(&self, site_id: &str) -> ServiceResult<Vec<ExecutionInfo>> {
+        let site = self.with_db(|db| db.get_site(site_id))?;
+        Ok(self.adapter.list_executions(&site)?)
+    }
+
+    pub fn get_zentao_context(
+        &self,
+        site_id: &str,
+        execution_id: i64,
+    ) -> ServiceResult<ZenTaoContext> {
+        let site = self.with_db(|db| db.get_site(site_id))?;
+        Ok(self.adapter.get_context(&site, execution_id)?)
+    }
+
+    // ---------- 同步入口 ----------
+
+    pub fn sync_now(
+        &self,
+        input: crate::models::integration::SyncInput,
+    ) -> ServiceResult<SyncOutcome> {
+        sync_now_impl(self, input)
+    }
+
+    // ---------- 发布入口 ----------
+
+    pub fn prepare_publish(&self, input: PreparePublishInput) -> ServiceResult<PublishPreview> {
+        prepare_publish_impl(self, input)
+    }
+
+    pub fn publish_task(&self, input: PublishInput) -> ServiceResult<PublishResult> {
+        publish_task_impl(self, input)
+    }
+
+    pub fn bind_remote_task(
+        &self,
+        input: crate::models::integration::BindRemoteTaskInput,
+    ) -> ServiceResult<crate::models::integration::BindRemoteTaskResult> {
+        bind_remote_task_impl(self, input)
+    }
+
+    pub fn get_operation(
+        &self,
+        id: &str,
+    ) -> ServiceResult<Option<crate::models::integration::OperationInfo>> {
+        get_operation_impl(self, id)
+    }
+
+    pub fn list_operations(
+        &self,
+        limit: u32,
+    ) -> ServiceResult<Vec<crate::models::integration::OperationInfo>> {
+        list_operations_impl(self, limit)
+    }
+
+    // ---------- 游标 ----------
+
+    /// 生成绑定数据空间、generation、筛选 hash 与有效期的游标。
+    pub fn make_cursor(&self, filter_hash: &str, page: u32, ttl_seconds: i64) -> String {
+        let snap = self.snapshot();
+        let payload = CursorPayload {
+            v: 1,
+            space_id: snap.space_id,
+            generation: snap.generation,
+            filter_hash: filter_hash.to_string(),
+            page: page.max(1),
+            expires_at: chrono::Utc::now().timestamp() + ttl_seconds.max(1),
+        };
+        let json = serde_json::to_vec(&payload).unwrap_or_default();
+        format!("c1:{}", hex_encode(&json))
+    }
+
+    /// 读取游标；过期、跨数据空间或筛选变化都拒绝，而不是静默换页。
+    pub fn read_cursor(&self, cursor: &str, filter_hash: &str) -> ServiceResult<u32> {
+        let raw = cursor
+            .strip_prefix("c1:")
+            .ok_or_else(|| ServiceError::new("CURSOR_EXPIRED", "游标格式无效"))?;
+        let bytes =
+            hex_decode(raw).ok_or_else(|| ServiceError::new("CURSOR_EXPIRED", "游标格式无效"))?;
+        let payload: CursorPayload = serde_json::from_slice(&bytes)
+            .map_err(|_| ServiceError::new("CURSOR_EXPIRED", "游标无法解析"))?;
+        if payload.v != 1 {
+            return Err(ServiceError::new("CURSOR_EXPIRED", "游标版本不受支持"));
+        }
+        if payload.expires_at < chrono::Utc::now().timestamp() {
+            return Err(ServiceError::new(
+                "CURSOR_EXPIRED",
+                "游标已过期，请重新查询",
+            ));
+        }
+        let snap = self.snapshot();
+        if payload.space_id != snap.space_id || payload.generation != snap.generation {
+            return Err(ServiceError::data_space_changed(
+                "游标属于另一个数据空间或已切库，请重新查询",
+            ));
+        }
+        if payload.filter_hash != filter_hash {
+            return Err(ServiceError::new(
+                "CURSOR_EXPIRED",
+                "筛选条件已变化，不能复用旧游标",
+            ));
+        }
+        Ok(payload.page.max(1))
+    }
+
+    // ---------- 同步/发布内部访问 ----------
+
+    pub(crate) fn state_lock(&self) -> std::sync::MutexGuard<'_, DataSpace> {
+        self.state.lock().unwrap()
+    }
+
+    pub(crate) fn set_syncing(&self, value: bool) {
+        self.syncing.store(value, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_syncing(&self) -> bool {
+        self.syncing.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn update_sync_status(&self, outcome: &SyncOutcome) {
+        let mut guard = self.sync_status.lock().unwrap();
+        guard.running = false;
+        guard.current_job_id = None;
+        guard.last_outcome = Some(outcome.clone());
+        if outcome.state == "succeeded" {
+            guard.last_success_at = outcome.last_success_at.clone();
+            guard.last_error = None;
+        } else {
+            guard.last_error = outcome.last_error.clone();
+        }
+    }
+}
+
+fn validate_site_input(input: &IntegrationSiteInput) -> ServiceResult<()> {
+    if input.name.trim().is_empty() {
+        return Err(ServiceError::validation("站点名称不能为空"));
+    }
+    let url = input.base_url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(ServiceError::validation(
+            "站点地址必须以 http:// 或 https:// 开头",
+        ));
+    }
+    if input.execution_ids.iter().any(|id| *id <= 0) {
+        return Err(ServiceError::validation("执行 ID 必须是正整数"));
+    }
+    Ok(())
+}
+
+fn integration_summary(db: &Database) -> std::result::Result<IntegrationSummary, TodoError> {
+    let sites = db.list_sites()?;
+    let scopes = db.list_scopes()?;
+    let mut last_success_at = None;
+    let mut last_error = None;
+    for scope in &scopes {
+        if let Some((success, _full)) = db.get_checkpoint(&scope.id)? {
+            if success.is_some() {
+                last_success_at = success;
+            }
+        }
+    }
+    if let Some(scope) = scopes.first() {
+        if let Some((_success, _full)) = db.get_checkpoint(&scope.id)? {
+            // last_error 需要单独查询；这里用 checkpoint 的错误展示。
+            last_error = db.get_last_error(&scope.id)?;
+        }
+    }
+    Ok(IntegrationSummary {
+        site_count: sites.len() as u64,
+        linked_task_count: db.count_remote_links()?,
+        last_success_at,
+        last_error,
+    })
+}
+
+fn sync_status_from_db(db: &Database) -> std::result::Result<SyncStatus, TodoError> {
+    let scope = db.default_scope()?;
+    let Some(scope) = scope else {
+        return Ok(SyncStatus::default());
+    };
+    let site = db.get_site(&scope.site_id).ok();
+    let checkpoint = db.get_checkpoint(&scope.id)?;
+    let last_error = db.get_last_error(&scope.id)?;
+    let last_outcome = db
+        .last_sync_job(&scope.id)
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_value(v).ok());
+    Ok(SyncStatus {
+        running: false,
+        current_job_id: None,
+        last_success_at: checkpoint.as_ref().and_then(|c| c.0.clone()),
+        last_full_scan_at: checkpoint.as_ref().and_then(|c| c.1.clone()),
+        last_error,
+        last_outcome,
+        next_poll_at: None,
+        scope: Some(scope),
+        site,
+    })
+}
+
+// ---------- 游标编码 ----------
+
+#[derive(Serialize, Deserialize)]
+struct CursorPayload {
+    v: u32,
+    space_id: String,
+    generation: u64,
+    filter_hash: String,
+    page: u32,
+    expires_at: i64,
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    for chunk in bytes.chunks(2) {
+        out.push((val(chunk[0])? << 4) | val(chunk[1])?);
+    }
+    Some(out)
+}
+
+/// 供 MCP 层构造稳定的筛选 hash。
+pub fn filter_hash(value: &serde_json::Value) -> String {
+    crate::storage::integration::content_hash(&serde_json::to_string(value).unwrap_or_default())
+}

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue';
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue';
 import { api } from '../lib/api';
 import { useTaskStore } from '../stores/taskStore';
 import { useProjectStore } from '../stores/projectStore';
@@ -106,7 +106,14 @@ async function loadDay() {
 onMounted(() => {
   loadActivity();
   loadDay();
+  window.addEventListener('wm:data-version', onDataVersion);
 });
+onBeforeUnmount(() => window.removeEventListener('wm:data-version', onDataVersion));
+
+function onDataVersion() {
+  loadActivity();
+  loadDay();
+}
 
 watch(cursor, loadActivity);
 watch([selectedDate, metric], loadDay);

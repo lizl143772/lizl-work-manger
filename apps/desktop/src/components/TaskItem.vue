@@ -5,7 +5,7 @@ import { useTaskStore } from '../stores/taskStore';
 import { useSubtaskStore } from '../stores/subtaskStore';
 import { useUiStore } from '../stores/uiStore';
 import { useProjectStore } from '../stores/projectStore';
-import { Circle, CheckCircle2, PlayCircle, Trash2, Flag, X, Clock, Calendar, Check, ChevronRight, ListChecks } from 'lucide-vue-next';
+import { Circle, CheckCircle2, PlayCircle, Trash2, Flag, X, Clock, Calendar, Check, ChevronRight, ListChecks, Link2 } from 'lucide-vue-next';
 import { taskDurationText } from '../lib/duration';
 import { marked } from 'marked';
 
@@ -114,6 +114,21 @@ const cardBorderClass = computed(() => {
 
 const taskProject = computed(() => projectStore.projects.find(p => p.id === props.task.project_id));
 const showProjectBadge = computed(() => (projectStore.currentViewId === 'inbox' || projectStore.currentViewId === 'completed') && !!taskProject.value);
+
+/** 远端原始状态 → 中文徽标；保留原始值，不把取消/暂停混成完成 */
+const remoteStateLabel = computed(() => {
+  const state = props.task.remote?.remote_state;
+  switch (state) {
+    case 'todo': return '未开始';
+    case 'in_progress': return '进行中';
+    case 'paused': return '已暂停';
+    case 'completed': return '已完成';
+    case 'closed_done': return '已关闭·完成';
+    case 'cancelled': return '已取消';
+    case 'closed_cancel': return '已关闭·取消';
+    default: return props.task.remote?.raw_status || '状态未知';
+  }
+});
 
 const changePriority = () => {
   const next = (props.task.priority + 1) % 4;
@@ -245,6 +260,16 @@ const deleteFromMenu = () => {
                 :style="{ backgroundColor: taskProject!.color }"
               ></span>
               <span>{{ taskProject!.name }}</span>
+            </span>
+            <span
+              v-if="task.remote"
+              class="flex items-center space-x-1 px-1.5 py-0.5 rounded-md bg-indigo-50 border border-indigo-100 text-indigo-600"
+              :title="`禅道来源：${task.remote.site_name} #${task.remote.remote_id}（原始状态 ${task.remote.raw_status || '未知'}）`"
+            >
+              <Link2 class="w-3 h-3" />
+              <span class="truncate max-w-[9rem]">{{ task.remote.site_name }} #{{ task.remote.remote_id }}</span>
+              <span class="text-indigo-400">·</span>
+              <span>{{ remoteStateLabel }}</span>
             </span>
             <span class="flex items-center space-x-1" title="录入时间">
               <span>录入: {{ formatDate(task.created_at) }}</span>
