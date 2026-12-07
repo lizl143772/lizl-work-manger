@@ -47,10 +47,31 @@ export interface TaskContentAttachment {
   filename?: string;
   mime?: string;
   size_bytes?: number;
-  read_state: 'inline_base64' | 'auth_required' | 'external_url' | 'unverified' | string;
+  read_state: 'inline_base64' | 'downloadable' | 'cached' | 'auth_required' | 'external_url' | 'unverified' | string;
   remote_path?: string;
   remote_url?: string;
   local_index?: number;
+  /** 是否可通过应用受控通道按需读取（仅 source=zentao） */
+  can_fetch?: boolean;
+  /** none / cached / stale */
+  cache_state?: string;
+  cached_size_bytes?: number;
+  cached_sha256?: string;
+  cache_expires_at?: string;
+}
+
+/** 按需读取的单张禅道图片（页面转 Blob URL 展示，不保存到列表） */
+export interface TaskAttachmentImage {
+  task_id: string;
+  attachment_id: string;
+  site_id: string;
+  file_id: string;
+  mime: string;
+  size_bytes: number;
+  sha256: string;
+  from_cache: boolean;
+  read_state: 'cached' | 'downloaded' | string;
+  data_base64: string;
 }
 
 export interface TaskContentView {

@@ -21,7 +21,7 @@
 - **标题可改**：抽屉顶部标题直接输入即改，失焦自动保存
 - **状态切换**：未开始 / 进行中 / 已完成三档分段按钮，切换即自动打点开始与完成时间
 - **描述编辑（阅读/编辑双模式）**：同步任务默认进入「阅读」态，正文经安全清洗后排版显示；点「编辑」才进入 Vditor，且只编辑 Markdown 基准（HTML 源会先归一为 Markdown，不会把原始 HTML 灌进编辑器），支持 Ctrl+V 粘贴图片
-- **禅道图片占位**：正文里的站内图片显示为「📷 附件 #ID（禅道图片，需登录查看）」徽标与结构化卡片，提供只读的「在浏览器打开查看」链接，不再裂图或泄漏裸 HTML
+- **禅道图片按需读取**：正文里的站内图片显示为「📷 附件 #ID（禅道站内图片，可在下方按需读取）」徽标与结构化卡片；卡片可调用应用受控通道读取真实图片（需本机 `zentao-cli` 已登录该站点），未登录时明确提示 `AUTH_REQUIRED` 与下一步，不裂图、不泄漏裸 HTML，也不让页面直接请求远端 URL
 - **远端正文冲突**：远端正文更新但本地也编辑过时，保留本地内容并提示，可折叠查看远端原文或显式「采用远端正文」
 - **时间规划**：一屏看清任务时间、实际开始、完成与耗时，可随时手动修正
 - **移动项目**：底部下拉直接换项目，跟随主任务的子任务一起走
@@ -63,7 +63,8 @@
 
 - **统一内容模型**：任务的 `description` 是唯一编辑基准，数据库额外记录 `content_format`（`html` / `markdown` / `plain` / `unknown`）、远端保真 `raw_remote_html`、正文指纹 `content_hash` / `last_synced_desc_hash` 与冲突标记 `remote_desc_conflict`。干净 Markdown 由后端按需派生，**不回写正文**，页面与 AI（MCP）读的是同一份口径。
 - **安全渲染**：前端正文统一经 `marked` 渲染后再用 **DOMPurify** 清洗；任何远端 HTML 都不会未清洗直接进入 `v-html`。`<script>`、`onload=`、`onerror=`、`javascript:` 等都会被清除。
-- **禅道图片**：后端用真正的 HTML 解析器（html5ever）识别三种真实形态（`{91.png}` + alt 路由、外包 `<a>`、已展开的 `src`），统一改写为 `![附件 #N](zentao-file://<site_id>/N.ext)`，前端渲染为占位徽标/卡片，提供需登录的只读查看链接；解析不出文件 ID 时保留明确占位，绝不静默删图。
+- **禅道图片**：后端用真正的 HTML 解析器（html5ever）识别三种真实形态（`{91.png}` + alt 路由、外包 `<a>`、已展开的 `src`），统一改写为 `![附件 #N](zentao-file://<site_id>/N.ext)`，前端渲染为占位徽标/卡片；解析不出文件 ID 时保留明确占位，绝不静默删图。
+- **受控图片读取与缓存（schema v15）**：站内图片经官方禅道 API v2 `GET /api.php/v2/files/<id>/download` 按需读取（**不是** Web 端 `index.php?m=file...` 路由，后者即使带 API Token 也会 302 到登录页）。凭据只由官方 `zentao-api` SDK 的 profile provider 在子进程中读取本机 `zentao-cli` 已保存的登录态，token 不进入应用日志/正文/MCP 配置。应用只接受“某任务里真实存在的附件”（`task_id + attachment_id`），不接受任意 URL 或裸 fileID；下载不跟随重定向、拒绝跨站、按文件魔数校验 PNG/JPEG/GIF/WebP/BMP，HTML/SVG/文本一律拒绝，默认 2 MiB、硬上限 5 MiB。缓存按数据空间与站点隔离、文件名不透明、原子写入并记录 SHA-256，默认 7 天有效、总容量 64 MiB；站点停用/改址/删除会清理旧缓存，切库后在途读取不会写入新库。
 - **同步不丢稿**：远端正文变化且本地已编辑时，只更新远端原文并标记冲突，绝不静默覆盖本地正文；可在详情里查看远端原文或显式「采用远端正文」。
 - **发布方向**：本地 Markdown/纯文本正文在发布预览阶段统一转为基础安全 HTML，预览看到的内容就是实际发给禅道 `--desc` 的内容。
 
@@ -187,7 +188,7 @@ zentao profile            # 可查看/切换已保存账号
 - 工具：`wm_app_info`、`wm_list_projects`、`wm_list_tasks`、`wm_get_task`、`wm_get_attachment`、`wm_list_subtasks`、`wm_get_zentao_context`、`wm_prepare_publish`、`wm_publish_task`、`wm_bind_remote_task`、`wm_sync_now`、`wm_resolve_unknown_operation`、`wm_get_operation`、`wm_create_task`、`wm_update_task`。
 - **结构化来源**：`wm_list_tasks` / `wm_get_task` 每条任务带 `remote` 对象（`provider` / `origin` / `remote_id` / `web_url` / `availability` / `last_synced_at` 等），`origin` 取值 `imported`（同步导入）/ `published`（本地发布）/ `bound`（手动绑定）/ `unknown`（历史关联不可证），与界面标签一致；AI 判断来源应读这些字段，不要从标题或正文猜测。`wm_get_task` 的文本摘要也会写明来源。列表默认不含正文与附件，来源字段不受影响，权限约束不变。
 - **正文格式契约**：`wm_get_task` 默认返回后端派生的干净 Markdown（`normalized_markdown`），不再是远端原始 HTML；同时返回 `content` 元数据（`source_format` / `derived_from_html` / `raw_available` / `local_edited` / `remote_desc_conflict`）。正文最多返回 8000 字符，可用 `max_description_chars` / `description_offset` 分段读取，带 `description_has_more` 与 `next_description_offset`；`include_raw=true` 时另按同样上限分页返回 `raw_remote_html`（远端保真原文）。
-- **附件按需读取**：`wm_get_task` 的 `attachments` 只给元数据（`id` / `uri` / `source` / `site_id` / `file_id` / `mime` / `read_state` / `remote_url`），**绝不内联 base64**。用 `wm_get_attachment(task_id, attachment_id, max_bytes?)` 按需取：本地粘贴图片（`source=local`）在字节上限内返回 MCP `image` content（默认 2 MiB、硬上限 5 MiB，超限返回 `ATTACHMENT_TOO_LARGE`）；禅道站内图片（`source=zentao`）返回 `read_state=auth_required` 与只读 `remote_url`（需登录禅道，CLI 0.4.4 无下载命令），不伪造图片、不读凭据、不做 OCR；外站图片只给链接。也可用 `resources/read` 读取 `wm://tasks/<task_id>/attachments/<attachment_id>`。
+- **附件按需读取**：`wm_get_task` 的 `attachments` 只给元数据（`id` / `uri` / `source` / `site_id` / `file_id` / `mime` / `read_state` / `can_fetch` / `cache_state` / `remote_url`），**绝不内联 base64**。用 `wm_get_attachment(task_id, attachment_id, max_bytes?)` 按需取：本地粘贴图片（`source=local`）与禅道站内图片（`source=zentao`，`read_state=cached/downloadable`）在字节上限内返回 MCP `image` content（默认 2 MiB、硬上限 5 MiB，超限返回 `TOO_LARGE`）；站内图片经受控 API v2 通道读取，未登录/无权限/远端不可用分别返回 `AUTH_REQUIRED` / `FORBIDDEN` / `REMOTE_UNAVAILABLE` 与下一步，AI 无需知道下载地址、cookie、token 或缓存路径；HTML/SVG/文本不会作为位图返回，不读凭据、不做 OCR；外站图片只给链接。也可用 `resources/read` 读取 `wm://tasks/<task_id>/attachments/<attachment_id>`。
 - **写正文格式**：`wm_create_task` / `wm_update_task` 的 `description_format` 只接受 `markdown`（默认）或 `plain`，**拒绝 `html`**；兼容别名 `description_markdown`，与 `description` 同时传会报冲突错误。`wm_update_task` 只修改本地，不触碰远端禅道。
 - 不暴露密码、任意 SQL、shell、任意路径工具；写操作全部走与页面相同的 Rust 领域服务。
 - 应用未启动时桥返回清晰的 `APP_UNAVAILABLE`；不会隐式启动应用窗口。stdio 读超时可配置（默认 300 秒，`WM_MCP_TIMEOUT_SECS` 或设置页），超时会提示“服务端可能仍在运行，请用 wm_get_operation / 同步中心查询，不要重复发布”。
@@ -217,6 +218,7 @@ Orca / 其他 MCP 客户端（stdio）示例：
 - **克隆库**：应用在应用配置目录维护 `space-registry.json`。启动与切库都会在打开读写连接/迁移/WAL/恢复作业**之前**用只读 immutable 方式检查身份；克隆或无法确认时默认拒绝，目标文件、schema 与 `-wal/-shm` 都不会被改动。启动失败会回落到默认库或 `data/recovery.db` 并在设置页提示，不会为了打开 UI 改写备份。
 - **显式生成新身份**：只有用户明确确认后，才在同一事务里把 `data_space_meta`、`publish_outbox.space_id`、`idempotency_keys.space_id`、`sync_jobs.data_space_id` 迁移到新身份；unknown 操作继续阻塞同任务重发，旧 operation/审计仍可追溯。存在 `sending` 发布或 `running` 同步作业时拒绝身份重置，需等作业停稳。
 - 已知限制：本轮不包含双向状态流转、附件上传、复杂子任务树、跨机 OAuth、独立常驻后台。关闭应用或电脑休眠时没有实时同步；Orca 也没有禅道事件，不能承诺“禅道一变更就触发”。
+- 图片读取：需要本机 `zentao-cli` 已登录对应站点（凭据由官方 SDK profile provider 在子进程中读取，应用不保存密码/token）；远端站点不在线或登录态失效时明确返回 `AUTH_REQUIRED`/`REMOTE_UNAVAILABLE`，不会把登录页当图片。不做 OCR，也不做附件上传。
 - 运维：`operations` 审计暂未自动清理，后续可按保留期清理；多实例共享同一份首选项/令牌，但每个实例的 loopback 端口与实例文件独立。
 - 重核预算超出时不会假称完整：同步结果会给出本轮重核数/待核查数并在 warnings 说明；重核失败会 partial。长期未观察对象按最久优先轮转，重启后仍继续。
 - 真实站点验证：本机 CLI 契约已按 0.4.4 离线 help 核实；实际服务器版本、权限、自定义字段与 idempotency 能力仍需要目标站点只读探测后再确认。

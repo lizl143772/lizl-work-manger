@@ -519,5 +519,44 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    if version < 15 {
+        // item114 受控远端图片读取：
+        // - 只保存缓存元数据与内容指纹；缓存文件在应用缓存目录按数据空间隔离存放；
+        // - `site_origin` 记录抓取时的 scheme://host:port，站点改址后旧缓存自动失效；
+        // - `cache_key` 是应用生成的不透明文件名，绝不使用远端路径；
+        // - 站点删除时由外键级联清理元数据（缓存文件由服务层同步删除）。
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS remote_file_cache (
+                site_id TEXT NOT NULL REFERENCES integration_sites(id) ON DELETE CASCADE,
+                file_id TEXT NOT NULL,
+                local_task_id TEXT,
+                object_type TEXT,
+                object_id TEXT,
+                mime TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                cache_key TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'zentao',
+                read_state TEXT NOT NULL DEFAULT 'cached',
+                site_origin TEXT NOT NULL,
+                fetched_at TEXT NOT NULL,
+                expires_at TEXT,
+                last_verified_at TEXT,
+                PRIMARY KEY (site_id, file_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_remote_file_cache_task
+            ON remote_file_cache(local_task_id);
+            CREATE INDEX IF NOT EXISTS idx_remote_file_cache_fetched
+            ON remote_file_cache(fetched_at);
+
+            INSERT INTO schema_migrations (version) VALUES (15);
+            ",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

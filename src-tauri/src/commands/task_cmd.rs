@@ -51,6 +51,20 @@ pub fn adopt_remote_content(
         .adopt_remote_content(&task_id, expected_revision)?)
 }
 
+/// 按需读取禅道站内图片（受控下载/缓存）；返回 base64 供页面转 Blob URL 展示。
+#[tauri::command]
+pub fn get_task_attachment(
+    state: State<AppState>,
+    task_id: String,
+    attachment_id: String,
+    max_bytes: Option<u64>,
+) -> CommandResult<todo_core::FetchedAttachmentView> {
+    Ok(state
+        .service
+        .fetch_task_attachment(&task_id, &attachment_id, max_bytes)?
+        .to_view())
+}
+
 #[tauri::command]
 pub fn create_task(state: State<AppState>, input: CreateTaskInput) -> CommandResult<Task> {
     Ok(state.service.create_task(input, None)?)

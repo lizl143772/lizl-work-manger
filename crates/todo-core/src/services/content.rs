@@ -124,7 +124,8 @@ pub struct AttachmentMeta {
     pub mime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
-    /// inline_base64（本地粘贴图）/ auth_required（禅道需登录）/ external_url / unverified
+    /// inline_base64（本地粘贴图）/ downloadable（禅道站内图，可按需读取）/
+    /// cached（已缓存）/ external_url / unverified / auth_required（读取时缺登录态）
     pub read_state: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_path: Option<String>,
@@ -133,6 +134,18 @@ pub struct AttachmentMeta {
     /// 本地附件在 `tasks.attachments` JSON 数组中的下标（仅 source=local）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_index: Option<usize>,
+    /// 是否可通过应用自身受控通道按需读取（仅 source=zentao）。
+    #[serde(default)]
+    pub can_fetch: bool,
+    /// none / cached / stale（仅 source=zentao）。
+    #[serde(default)]
+    pub cache_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_expires_at: Option<String>,
 }
 
 impl AttachmentMeta {
@@ -180,6 +193,8 @@ pub struct ContentSource {
     pub site_base_url: Option<String>,
     /// 从远端快照 `files` / `storyFiles` 解析出的附件元数据。
     pub remote_files: Vec<RemoteFileMeta>,
+    /// 本站点已缓存的远端附件元数据（用于标注 cached/downloadable）。
+    pub cached_files: Vec<crate::models::integration::RemoteFileCacheRecord>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -262,10 +277,15 @@ pub fn derive_view(src: &ContentSource, include_raw: bool) -> ContentView {
             filename: file.filename.clone(),
             mime: file.mime.clone().or_else(|| mime_from_ext(ext.as_deref())),
             size_bytes: file.size_bytes,
-            read_state: "auth_required".into(),
+            read_state: "downloadable".into(),
             remote_path: Some(remote_path.clone()),
             remote_url: base_url.map(|b| join_url(b, &remote_path)),
             local_index: None,
+            can_fetch: true,
+            cache_state: "none".into(),
+            cached_size_bytes: None,
+            cached_sha256: None,
+            cache_expires_at: None,
         });
     }
 
@@ -287,12 +307,56 @@ pub fn derive_view(src: &ContentSource, include_raw: bool) -> ContentView {
                 remote_path: None,
                 remote_url: None,
                 local_index: Some(index),
+                can_fetch: false,
+                cache_state: "none".into(),
+                cached_size_bytes: None,
+                cached_sha256: None,
+                cache_expires_at: None,
             });
         }
     }
 
+    // 标注站内图片的缓存状态：命中且未过期 = cached；origin 变化/过期 = stale。
+    let current_origin = base_url.and_then(site_origin);
+    let now = chrono::Utc::now();
     for attachment in attachments.iter_mut() {
         attachment.uri = format!("wm://tasks/{}/attachments/{}", src.task_id, attachment.id);
+        if attachment.source != "zentao" {
+            continue;
+        }
+        let Some(file_id) = attachment.file_id.as_deref() else {
+            continue;
+        };
+        if let Some(record) = src
+            .cached_files
+            .iter()
+            .find(|record| record.file_id == file_id)
+        {
+            let origin_ok = match (&current_origin, record.site_origin.is_empty()) {
+                (Some(current), false) => *current == record.site_origin,
+                _ => false,
+            };
+            let not_expired = record
+                .expires_at
+                .as_deref()
+                .map(|value| !is_expired(value, now))
+                .unwrap_or(true);
+            if origin_ok && not_expired {
+                attachment.read_state = "cached".into();
+                attachment.cache_state = "cached".into();
+                attachment.cached_size_bytes = Some(record.size_bytes);
+                attachment.cached_sha256 = Some(record.sha256.clone());
+                attachment.cache_expires_at = record.expires_at.clone();
+                if attachment.size_bytes.is_none() {
+                    attachment.size_bytes = Some(record.size_bytes);
+                }
+                if attachment.mime.is_none() {
+                    attachment.mime = Some(record.mime.clone());
+                }
+            } else {
+                attachment.cache_state = "stale".into();
+            }
+        }
     }
 
     let local_edited = match (
@@ -405,10 +469,15 @@ fn extract_from_text(
                 filename: Some(file.to_string()),
                 mime: mime_from_ext(ext.as_deref()),
                 size_bytes: None,
-                read_state: "auth_required".into(),
+                read_state: "downloadable".into(),
                 remote_path: Some(remote_path.clone()),
                 remote_url: base_url.map(|base| join_url(base, &remote_path)),
                 local_index: None,
+                can_fetch: true,
+                cache_state: "none".into(),
+                cached_size_bytes: None,
+                cached_sha256: None,
+                cache_expires_at: None,
             });
         }
     }
@@ -676,13 +745,18 @@ fn render_image(node: &dom_query::NodeRef<'_>, ctx: &mut RenderCtx) -> String {
                 filename: Some(format!("{}.{}", file_id, ext)),
                 mime: mime_from_ext(Some(&ext)),
                 size_bytes: None,
-                read_state: "auth_required".into(),
+                read_state: "downloadable".into(),
                 remote_path: Some(remote_path.clone()),
                 remote_url: ctx
                     .base_url
                     .as_deref()
                     .map(|base| join_url(base, &remote_path)),
                 local_index: None,
+                can_fetch: true,
+                cache_state: "none".into(),
+                cached_size_bytes: None,
+                cached_sha256: None,
+                cache_expires_at: None,
             });
         }
         let alt_text = if alt.trim().is_empty()
@@ -728,6 +802,11 @@ fn render_image(node: &dom_query::NodeRef<'_>, ctx: &mut RenderCtx) -> String {
             remote_path: None,
             remote_url: Some(src.clone()),
             local_index: None,
+            can_fetch: false,
+            cache_state: "none".into(),
+            cached_size_bytes: None,
+            cached_sha256: None,
+            cache_expires_at: None,
         });
         let alt_text = if alt.trim().is_empty() {
             "外站图片".to_string()
@@ -851,6 +930,57 @@ fn join_url(base: &str, path: &str) -> String {
         format!("{}{}", base, path)
     } else {
         format!("{}/{}", base, path)
+    }
+}
+
+/// 归一化站点 origin 为 `scheme://host:port`（默认端口显式补全）。
+///
+/// 只接受 http/https；拒绝 userinfo（`user@host`）与空 host。它既用于绘制
+/// 缓存失效边界，也用于下载前的站点校验，因此保持纯函数、可单测。
+pub fn site_origin(base_url: &str) -> Option<String> {
+    let trimmed = base_url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme = scheme.trim().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port, bracketed) = if let Some(stripped) = authority.strip_prefix('[') {
+        let close = stripped.find(']')?;
+        let host = &stripped[..close];
+        let after = &stripped[close + 1..];
+        let port = after.strip_prefix(':').unwrap_or("");
+        (host, port, true)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+                (host, port, false)
+            }
+            _ => (authority, "", false),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let default_port = if scheme == "https" { "443" } else { "80" };
+    let port = if port.is_empty() { default_port } else { port };
+    let host = host.to_ascii_lowercase();
+    let host = if bracketed {
+        format!("[{}]", host)
+    } else {
+        host
+    };
+    Some(format!("{}://{}:{}", scheme, host, port))
+}
+
+fn is_expired(value: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    match chrono::DateTime::parse_from_rfc3339(value) {
+        Ok(at) => at.with_timezone(&chrono::Utc) <= now,
+        // 无法解析的过期时间按“已过期”处理，宁可重新拉取也不无限信任旧缓存。
+        Err(_) => true,
     }
 }
 
@@ -1319,7 +1449,8 @@ mod tests {
                 .find(|a| a.file_id.as_deref() == Some(file_id))
                 .expect("应解析出结构化图片引用");
             assert_eq!(att.source, "zentao");
-            assert_eq!(att.read_state, "auth_required");
+            assert_eq!(att.read_state, "downloadable");
+            assert!(att.can_fetch, "站内图片应可按需读取");
             assert_eq!(att.ext.as_deref(), Some("png"));
             assert_eq!(
                 att.remote_path,
@@ -1464,6 +1595,7 @@ mod tests {
                 mime: Some("image/png".into()),
                 size_bytes: Some(2048),
             }],
+            cached_files: Vec::new(),
         };
         let view = derive_view(&src, true);
         assert_eq!(view.content_format, "html");
@@ -1482,6 +1614,8 @@ mod tests {
         assert_eq!(zentao.len(), 1, "同一 fileID 不得重复");
         assert_eq!(zentao[0].filename.as_deref(), Some("截图.png"));
         assert_eq!(zentao[0].size_bytes, Some(2048));
+        assert_eq!(zentao[0].read_state, "downloadable");
+        assert!(zentao[0].can_fetch);
         // 本地附件只给元数据，URI 带任务作用域。
         let local = view
             .attachments
@@ -1494,5 +1628,59 @@ mod tests {
         // 序列化结果里绝不能出现 base64 正文。
         let json = serde_json::to_string(&view).unwrap();
         assert!(!json.contains("iVBORw0KGgo"), "元数据不得夹带 base64");
+    }
+
+    #[test]
+    fn cached_file_marks_attachment_cached_and_stale_origin_marks_stale() {
+        let base = ContentSource {
+            task_id: "task-1".into(),
+            description: Some(
+                r#"<p><img src="{91.png}" alt="index.php?m=file&amp;f=read&amp;t=png&amp;fileID=91" /></p>"#
+                    .into(),
+            ),
+            content_format: Some("html".into()),
+            site_id: Some(SITE.into()),
+            site_base_url: Some(BASE.into()),
+            cached_files: vec![crate::models::integration::RemoteFileCacheRecord {
+                site_id: SITE.into(),
+                file_id: "91".into(),
+                local_task_id: Some("task-1".into()),
+                object_type: None,
+                object_id: None,
+                mime: "image/png".into(),
+                size_bytes: 1234,
+                sha256: "abc".into(),
+                cache_key: "91-abc.png".into(),
+                source: "zentao".into(),
+                read_state: "cached".into(),
+                site_origin: site_origin(BASE).unwrap(),
+                fetched_at: "2026-01-01T00:00:00+00:00".into(),
+                expires_at: Some("2099-01-01T00:00:00+00:00".into()),
+                last_verified_at: None,
+            }],
+            ..Default::default()
+        };
+        let view = derive_view(&base, false);
+        let att = view
+            .attachments
+            .iter()
+            .find(|a| a.file_id.as_deref() == Some("91"))
+            .unwrap();
+        assert_eq!(att.read_state, "cached");
+        assert_eq!(att.cache_state, "cached");
+        assert_eq!(att.cached_size_bytes, Some(1234));
+        assert_eq!(att.cached_sha256.as_deref(), Some("abc"));
+
+        // 站点改址后旧缓存不能继续显示为 cached。
+        let mut stale = base.clone();
+        stale.site_base_url = Some("http://other.example.com:18888".into());
+        let view = derive_view(&stale, false);
+        let att = view
+            .attachments
+            .iter()
+            .find(|a| a.file_id.as_deref() == Some("91"))
+            .unwrap();
+        assert_eq!(att.read_state, "downloadable");
+        assert_eq!(att.cache_state, "stale");
     }
 }

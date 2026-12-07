@@ -388,11 +388,22 @@ fn setup_with_pages(
     permissions: McpPermissions,
     pages: Vec<FakePage>,
 ) -> (Arc<WorkManagerService>, PathBuf) {
+    let (service, path, _adapter) = setup_with_pages_and_adapter(permissions, pages);
+    (service, path)
+}
+
+fn setup_with_pages_and_adapter(
+    permissions: McpPermissions,
+    pages: Vec<FakePage>,
+) -> (Arc<WorkManagerService>, PathBuf, Arc<FakeAdapter>) {
     let dir = std::env::temp_dir().join(format!("wm-mcp-content-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("tasks.db");
-    let adapter = Arc::new(FakeAdapter::new(pages)) as Arc<dyn ZenTaoAdapter>;
-    let service = Arc::new(WorkManagerService::open(&path, adapter).unwrap());
+    let adapter = Arc::new(FakeAdapter::new(pages));
+    let service = Arc::new(
+        WorkManagerService::open(&path, adapter.clone() as Arc<dyn ZenTaoAdapter>).unwrap(),
+    );
+    service.set_remote_file_cache_root(dir.join("remote-file-cache"));
     service.set_mcp_config(McpRuntimeConfig {
         enabled: true,
         permissions,
@@ -400,7 +411,7 @@ fn setup_with_pages(
         token_configured: true,
         instance_id: None,
     });
-    (service, path)
+    (service, path, adapter)
 }
 
 fn configure_site_and_sync(service: &WorkManagerService) -> String {
@@ -483,7 +494,8 @@ fn get_task_returns_clean_markdown_content_and_attachment_metadata() {
         .find(|a| a["source"] == "zentao")
         .expect("应有禅道图片元数据");
     assert_eq!(zentao["file_id"], "91");
-    assert_eq!(zentao["read_state"], "auth_required");
+    assert_eq!(zentao["read_state"], "downloadable");
+    assert_eq!(zentao["can_fetch"], true);
     assert!(zentao["uri"].as_str().unwrap().starts_with("wm://tasks/"));
     assert!(zentao["remote_url"].as_str().unwrap().contains("fileID=91"));
     assert!(
@@ -525,7 +537,7 @@ fn get_attachment_returns_zentao_auth_required_and_local_image() {
     let tasks = service.list_tasks(Default::default()).unwrap();
     let task_id = tasks.items[0].id.clone();
 
-    // 禅道图片：明确 auth_required，不伪造图片。
+    // 禅道图片：未配置登录/下载时返回结构化 AUTH_REQUIRED，不伪造图片。
     let zentao = call(
         &handler,
         50,
@@ -533,7 +545,10 @@ fn get_attachment_returns_zentao_auth_required_and_local_image() {
         json!({"task_id": task_id, "attachment_id": "att-zentao-91"}),
     );
     let zsc = &zentao["result"]["structuredContent"];
+    assert_eq!(zentao["result"]["isError"], true);
+    assert_eq!(zsc["error"]["code"], "AUTH_REQUIRED");
     assert_eq!(zsc["read_state"], "auth_required");
+    assert_eq!(zsc["attachment"]["file_id"], "91");
     assert!(zsc["remote_url"].as_str().unwrap().contains("fileID=91"));
     assert!(
         zentao["result"]["content"]
@@ -541,9 +556,8 @@ fn get_attachment_returns_zentao_auth_required_and_local_image() {
             .unwrap()
             .iter()
             .all(|b| b["type"] != "image"),
-        "禅道图片未下载前不得伪造 image block"
+        "未取得登录态时不得伪造 image block"
     );
-    assert_ne!(zentao["result"]["isError"], true, "这是明确状态而非失败");
 
     // 本地粘贴图片：在字节上限内返回 MCP image content。
     let local = service
@@ -606,6 +620,83 @@ fn get_attachment_returns_zentao_auth_required_and_local_image() {
         too_large["result"]["structuredContent"]["error"]["code"],
         "ATTACHMENT_TOO_LARGE"
     );
+
+    let _ = std::fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn get_attachment_returns_zentao_image_content_and_resource_blob() {
+    use todo_core::integrations::fake::FakeFileResponse;
+
+    let (service, db, adapter) = setup_with_pages_and_adapter(
+        McpPermissions::none(),
+        vec![FakePage::new(vec![imported_task_with_image()])],
+    );
+    configure_site_and_sync(&service);
+    // 受控通道返回一张真实 PNG 魔数的位图。
+    let png: Vec<u8> = {
+        let mut v = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        v.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
+        v
+    };
+    adapter.set_file_response(
+        "91",
+        FakeFileResponse::Bytes {
+            content_type: Some("application/octet-stream".into()),
+            body: png.clone(),
+        },
+    );
+    let handler = McpHandler::new(service.clone());
+    let tasks = service.list_tasks(Default::default()).unwrap();
+    let task_id = tasks.items[0].id.clone();
+
+    let first = call(
+        &handler,
+        60,
+        "wm_get_attachment",
+        json!({"task_id": task_id, "attachment_id": "att-zentao-91"}),
+    );
+    let blocks = first["result"]["content"].as_array().unwrap();
+    let image = blocks
+        .iter()
+        .find(|b| b["type"] == "image")
+        .expect("站内图片应返回 MCP image content");
+    assert_eq!(image["mimeType"], "image/png");
+    assert_eq!(first["result"]["structuredContent"]["from_cache"], false);
+    assert_eq!(
+        first["result"]["structuredContent"]["read_state"],
+        "downloaded"
+    );
+
+    // 第二次应命中本地缓存（不再依赖适配器）。
+    adapter.set_file_response(
+        "91",
+        FakeFileResponse::Error(todo_core::AdapterError::non_retryable(
+            "AUTH_REQUIRED",
+            "不应再次访问远端",
+        )),
+    );
+    let second = call(
+        &handler,
+        61,
+        "wm_get_attachment",
+        json!({"task_id": task_id, "attachment_id": "att-zentao-91"}),
+    );
+    assert_eq!(second["result"]["isError"], false);
+    assert_eq!(second["result"]["structuredContent"]["from_cache"], true);
+    assert_eq!(
+        second["result"]["structuredContent"]["read_state"],
+        "cached"
+    );
+
+    // resources/read 走同一实现，返回 blob。
+    let uri = "wm://tasks/".to_string() + &task_id + "/attachments/att-zentao-91";
+    let read = rpc(&handler, 62, "resources/read", json!({"uri": uri}));
+    let blob = read["result"]["contents"][0]["blob"]
+        .as_str()
+        .expect("resources/read 应返回 blob");
+    assert!(!blob.is_empty());
+    assert_eq!(read["result"]["contents"][0]["mimeType"], "image/png");
 
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }

@@ -4,10 +4,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::json;
 
-use crate::integrations::{AdapterError, ZenTaoAdapter};
+use crate::integrations::{AdapterError, FetchedRemoteFile, ZenTaoAdapter};
 use crate::models::integration::{
     CliProbe, CreateRemoteTaskPayload, ExecutionInfo, OptionItem, RemoteTaskData, RemoteTaskPage,
     SiteConfig, SyncScope, ZenTaoContext,
@@ -42,6 +43,17 @@ pub enum FakeCreateMode {
     VerifyFails,
 }
 
+#[derive(Clone, Debug)]
+pub enum FakeFileResponse {
+    /// 成功返回给定字节与 Content-Type。
+    Bytes {
+        content_type: Option<String>,
+        body: Vec<u8>,
+    },
+    /// 稳定错误（401/403/404/超时等）。
+    Error(AdapterError),
+}
+
 pub struct FakeAdapter {
     pub pages: Mutex<Vec<FakePage>>,
     pub fail_pages: Mutex<HashSet<u32>>,
@@ -53,6 +65,10 @@ pub struct FakeAdapter {
     /// 重核/详情 GET 的确定性错误注入（用于 403/404/CLI 退出等路径）。
     pub get_task_error: Mutex<Option<AdapterError>>,
     pub list_hook: Mutex<Option<Arc<dyn Fn(u32) + Send + Sync>>>,
+    /// 受控下载的响应注入，按 file_id 索引；未配置时返回 AUTH_REQUIRED。
+    pub file_responses: Mutex<HashMap<String, FakeFileResponse>>,
+    /// 下载开始前的钩子（用于切库/取消等竞态测试）。
+    pub fetch_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub context: Mutex<ZenTaoContext>,
     pub executions: Mutex<Vec<ExecutionInfo>>,
     pub probe: Mutex<CliProbe>,
@@ -71,6 +87,8 @@ impl FakeAdapter {
             verify_fails: Mutex::new(HashSet::new()),
             get_task_error: Mutex::new(None),
             list_hook: Mutex::new(None),
+            file_responses: Mutex::new(HashMap::new()),
+            fetch_hook: Mutex::new(None),
             context: Mutex::new(ZenTaoContext {
                 site_id: "site-fake".into(),
                 execution_id: 1,
@@ -164,6 +182,18 @@ impl FakeAdapter {
 
     pub fn set_pages(&self, pages: Vec<FakePage>) {
         *self.pages.lock().unwrap() = pages;
+    }
+
+    /// 配置某个 fileID 的受控下载响应（成功字节或稳定错误）。
+    pub fn set_file_response(&self, file_id: &str, response: FakeFileResponse) {
+        self.file_responses
+            .lock()
+            .unwrap()
+            .insert(file_id.to_string(), response);
+    }
+
+    pub fn set_fetch_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.fetch_hook.lock().unwrap() = Some(hook);
     }
 
     fn next_remote_id(&self) -> String {
@@ -360,6 +390,46 @@ impl ZenTaoAdapter for FakeAdapter {
         ctx.site_id = site.id.clone();
         ctx.execution_id = execution_id;
         Ok(ctx)
+    }
+
+    fn fetch_file(
+        &self,
+        _site: &SiteConfig,
+        file_id: &str,
+        max_bytes: u64,
+        _timeout: Duration,
+    ) -> Result<FetchedRemoteFile, AdapterError> {
+        if let Some(hook) = self.fetch_hook.lock().unwrap().clone() {
+            hook();
+        }
+        let response = self
+            .file_responses
+            .lock()
+            .unwrap()
+            .get(file_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                FakeFileResponse::Error(AdapterError::non_retryable(
+                    "AUTH_REQUIRED",
+                    "fake 未配置凭据",
+                ))
+            });
+        match response {
+            FakeFileResponse::Error(err) => Err(err),
+            FakeFileResponse::Bytes { content_type, body } => {
+                if body.len() as u64 > max_bytes {
+                    return Err(AdapterError::non_retryable(
+                        "TOO_LARGE",
+                        "fake 响应超过字节上限",
+                    ));
+                }
+                Ok(FetchedRemoteFile {
+                    status: 200,
+                    content_type,
+                    bytes: body,
+                })
+            }
+        }
     }
 }
 

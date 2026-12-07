@@ -526,6 +526,33 @@ impl McpPermissions {
     }
 }
 
+/// 远端附件缓存元数据（DB 与页面/MCP 元数据共用）。
+///
+/// 只记录可安全外露的元数据：不包含 token/cookie、远端服务器绝对路径或凭据。
+/// `cache_key` 是应用自己生成的不透明文件名，绝不采用远端路径。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteFileCacheRecord {
+    pub site_id: String,
+    pub file_id: String,
+    pub local_task_id: Option<String>,
+    pub object_type: Option<String>,
+    pub object_id: Option<String>,
+    pub mime: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    /// 不透明缓存文件名（相对 `cache_root/<space_id>/<site_id>/`）。
+    pub cache_key: String,
+    /// 目前固定为 `zentao`。
+    pub source: String,
+    /// `cached`。
+    pub read_state: String,
+    /// 抓取时校验过的站点 `scheme://host:port`；站点改址后旧缓存视为失效。
+    pub site_origin: String,
+    pub fetched_at: String,
+    pub expires_at: Option<String>,
+    pub last_verified_at: Option<String>,
+}
+
 /// MCP 暴露的应用信息。刻意不返回完整私人路径或任何凭据。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppInfo {

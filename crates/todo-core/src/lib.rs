@@ -10,9 +10,9 @@ pub use models::integration::{
     AppInfo, BindRemoteTaskInput, BindRemoteTaskResult, CliProbe, CreateRemoteTaskPayload,
     ExecutionInfo, IntegrationConfig, IntegrationSiteInput, McpPermissions, OperationInfo,
     PreparePublishInput, PublishFields, PublishInput, PublishPreview, PublishResult,
-    RemoteLinkInfo, RemoteRef, RemoteTaskData, RemoteTaskPage, RemoteTaskState,
-    ResolveUnknownOperationInput, ResolveUnknownOperationResult, SiteConfig, SiteProbe, SyncInput,
-    SyncOutcome, SyncScope, SyncStatus, ZenTaoContext,
+    RemoteFileCacheRecord, RemoteLinkInfo, RemoteRef, RemoteTaskData, RemoteTaskPage,
+    RemoteTaskState, ResolveUnknownOperationInput, ResolveUnknownOperationResult, SiteConfig,
+    SiteProbe, SyncInput, SyncOutcome, SyncScope, SyncStatus, ZenTaoContext,
 };
 pub use models::password::{
     CreatePasswordInput, PasswordCategory, PasswordEntry, PasswordPage, PasswordQuery,
@@ -24,6 +24,7 @@ pub use models::task::{
     TaskStats, TaskStatus,
 };
 pub use services::content::{AttachmentMeta, ContentFormat, ContentView};
+pub use services::remote_file::{FetchedAttachment, FetchedAttachmentView};
 pub use services::{
     DataSpaceSnapshot, McpRuntimeConfig, ServiceAppInfo, ServiceError, ServiceResult, SpaceBinding,
     WorkManagerService,

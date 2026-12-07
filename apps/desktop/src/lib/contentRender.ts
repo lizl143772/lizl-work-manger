@@ -39,9 +39,9 @@ function fileLabel(file: string): string {
 function zentaoPlaceholder(_alt: string, _siteId: string, file: string): string {
   const id = fileLabel(file);
   return (
-    `<span class="zentao-img-badge" title="禅道图片，需登录查看">` +
+    `<span class="zentao-img-badge" title="禅道站内图片，可在附件区按需读取">` +
     `📷 附件 #${escapeHtml(id)}` +
-    `<span class="zentao-img-hint">（禅道图片，需登录查看）</span>` +
+    `<span class="zentao-img-hint">（禅道站内图片，可在下方按需读取）</span>` +
     `</span>`
   );
 }

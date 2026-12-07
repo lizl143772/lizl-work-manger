@@ -147,8 +147,8 @@ impl McpHandler {
     }
 
     /// `resources/read`：只支持 `wm://tasks/<task_id>/attachments/<attachment_id>`。
-    /// 与 `wm_get_attachment` 共用同一读取实现；本地图片返回 blob，禅道图片返回
-    /// auth_required 的文本说明与只读链接。
+    /// 与 `wm_get_attachment` 共用同一读取实现；本地图片与已受控拉取的站内图片
+    /// 返回 blob，失败时返回带稳定错误码的协议错误（不伪装成断线）。
     fn resources_read(&self, params: &Value) -> Result<Value, (i64, String)> {
         let uri = params
             .get("uri")
@@ -157,17 +157,19 @@ impl McpHandler {
         let (task_id, attachment_id) = parse_attachment_uri(uri)
             .ok_or_else(|| (-32602, format!("不支持的资源 URI：{uri}")))?;
         let read = tools::read_attachment(&self.service, &task_id, &attachment_id, None)
-            .map_err(|e| (-32602, e.message))?;
-        match (read.read_state.as_str(), read.data_base64) {
-            ("inline_base64", Some(data)) => Ok(json!({
+            .map_err(|e| (-32602, format!("[{}] {}", e.code, e.message)))?;
+        if let Some(err) = read.error {
+            return Err((-32602, format!("[{}] {}", err.code, err.message)));
+        }
+        match read.data_base64 {
+            Some(data) => Ok(json!({
                 "contents": [{
                     "uri": uri,
                     "mimeType": read.mime.clone().unwrap_or_else(|| "application/octet-stream".into()),
                     "blob": data
                 }]
             })),
-            ("too_large", _) => Err((-32602, read.message)),
-            _ => {
+            None => {
                 let mut text = read.message.clone();
                 if let Some(url) = read.remote_url.as_deref() {
                     text.push_str(&format!("\n远程只读链接：{url}"));

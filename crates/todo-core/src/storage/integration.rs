@@ -11,8 +11,8 @@ use uuid::Uuid;
 use crate::error::{Result, TodoError};
 use crate::integrations::time::{minutes_between, parse_remote_datetime, SiteTimeZone};
 use crate::models::integration::{
-    IntegrationSiteInput, OperationInfo, PublishPreview, RemoteLinkInfo, RemoteTaskData,
-    RemoteTaskState, SiteConfig, SyncScope,
+    IntegrationSiteInput, OperationInfo, PublishPreview, RemoteFileCacheRecord, RemoteLinkInfo,
+    RemoteTaskData, RemoteTaskState, SiteConfig, SyncScope,
 };
 use crate::models::task::{Task, TaskStatus};
 use crate::storage::db::Database;
@@ -548,8 +548,141 @@ impl Database {
             "DELETE FROM integration_scopes WHERE site_id = ?1",
             params![id],
         )?;
+        // 远端附件缓存元数据随站点级联删除；缓存文件由服务层在删除前清理。
+        tx.execute(
+            "DELETE FROM remote_file_cache WHERE site_id = ?1",
+            params![id],
+        )?;
         tx.execute("DELETE FROM integration_sites WHERE id = ?1", params![id])?;
         tx.commit()?;
+        Ok(())
+    }
+
+    // ---------- 远端附件缓存元数据 ----------
+
+    const REMOTE_FILE_CACHE_COLUMNS: &'static str = "site_id, file_id, local_task_id, object_type, object_id, mime, size_bytes, sha256, cache_key, source, read_state, site_origin, fetched_at, expires_at, last_verified_at";
+
+    fn map_remote_file_cache(row: &rusqlite::Row) -> rusqlite::Result<RemoteFileCacheRecord> {
+        Ok(RemoteFileCacheRecord {
+            site_id: row.get(0)?,
+            file_id: row.get(1)?,
+            local_task_id: row.get(2)?,
+            object_type: row.get(3)?,
+            object_id: row.get(4)?,
+            mime: row.get(5)?,
+            size_bytes: row.get::<_, i64>(6)?.max(0) as u64,
+            sha256: row.get(7)?,
+            cache_key: row.get(8)?,
+            source: row.get(9)?,
+            read_state: row.get(10)?,
+            site_origin: row.get(11)?,
+            fetched_at: row.get(12)?,
+            expires_at: row.get(13)?,
+            last_verified_at: row.get(14)?,
+        })
+    }
+
+    pub fn upsert_remote_file_cache(&self, record: &RemoteFileCacheRecord) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO remote_file_cache
+             (site_id, file_id, local_task_id, object_type, object_id, mime, size_bytes, sha256,
+              cache_key, source, read_state, site_origin, fetched_at, expires_at, last_verified_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+             ON CONFLICT(site_id, file_id) DO UPDATE SET
+               local_task_id = excluded.local_task_id,
+               object_type = excluded.object_type,
+               object_id = excluded.object_id,
+               mime = excluded.mime,
+               size_bytes = excluded.size_bytes,
+               sha256 = excluded.sha256,
+               cache_key = excluded.cache_key,
+               source = excluded.source,
+               read_state = excluded.read_state,
+               site_origin = excluded.site_origin,
+               fetched_at = excluded.fetched_at,
+               expires_at = excluded.expires_at,
+               last_verified_at = excluded.last_verified_at",
+            params![
+                record.site_id,
+                record.file_id,
+                record.local_task_id,
+                record.object_type,
+                record.object_id,
+                record.mime,
+                record.size_bytes as i64,
+                record.sha256,
+                record.cache_key,
+                record.source,
+                record.read_state,
+                record.site_origin,
+                record.fetched_at,
+                record.expires_at,
+                record.last_verified_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_remote_file_cache(
+        &self,
+        site_id: &str,
+        file_id: &str,
+    ) -> Result<Option<RemoteFileCacheRecord>> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {} FROM remote_file_cache WHERE site_id = ?1 AND file_id = ?2",
+                    Self::REMOTE_FILE_CACHE_COLUMNS
+                ),
+                params![site_id, file_id],
+                Self::map_remote_file_cache,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_remote_file_cache_for_site(
+        &self,
+        site_id: &str,
+    ) -> Result<Vec<RemoteFileCacheRecord>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM remote_file_cache WHERE site_id = ?1 ORDER BY fetched_at ASC",
+            Self::REMOTE_FILE_CACHE_COLUMNS
+        ))?;
+        let rows = stmt.query_map(params![site_id], Self::map_remote_file_cache)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_remote_file_cache(&self) -> Result<Vec<RemoteFileCacheRecord>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {} FROM remote_file_cache ORDER BY fetched_at ASC",
+            Self::REMOTE_FILE_CACHE_COLUMNS
+        ))?;
+        let rows = stmt.query_map([], Self::map_remote_file_cache)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_remote_file_cache(&self, site_id: &str, file_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM remote_file_cache WHERE site_id = ?1 AND file_id = ?2",
+            params![site_id, file_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_remote_file_cache_for_site(&self, site_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM remote_file_cache WHERE site_id = ?1",
+            params![site_id],
+        )?;
         Ok(())
     }
 

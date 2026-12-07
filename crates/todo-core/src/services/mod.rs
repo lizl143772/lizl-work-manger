@@ -10,6 +10,7 @@
 
 pub mod content;
 pub mod publish;
+pub mod remote_file;
 pub mod sync;
 
 use std::collections::BTreeMap;
@@ -410,6 +411,12 @@ pub struct WorkManagerService {
     change_listener: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     mcp_config: RwLock<McpRuntimeConfig>,
     app_mode: String,
+    /// 远端附件缓存根目录；实际文件放在 `<root>/<space_id>/<site_id>/`。
+    /// Tauri 层按开发/正式环境分别设置，测试使用独立临时目录。
+    remote_file_cache_root: Mutex<PathBuf>,
+    /// 远端图片下载串行锁：限制同一进程同时只有一个网络读取，避免并发峰值。
+    /// 只包住网络调用，不持有数据库锁；每次读取仍有独立超时。
+    remote_file_fetch_lock: Mutex<()>,
     /// 可选的跨库身份登记文件，用于检测克隆库（同一 space_id 出现在不同路径）。
     registry_path: Option<PathBuf>,
     clone_warning: Mutex<Option<String>>,
@@ -485,6 +492,8 @@ impl WorkManagerService {
             } else {
                 "release".into()
             },
+            remote_file_cache_root: Mutex::new(std::env::temp_dir().join("wm-remote-files")),
+            remote_file_fetch_lock: Mutex::new(()),
             registry_path,
             clone_warning: Mutex::new(None),
             #[cfg(test)]
@@ -530,6 +539,15 @@ impl WorkManagerService {
 
     pub(crate) fn adapter(&self) -> &Arc<dyn ZenTaoAdapter> {
         &self.adapter
+    }
+
+    /// 设置远端附件缓存根目录（开发/正式缓存应分开）。
+    pub fn set_remote_file_cache_root(&self, root: PathBuf) {
+        *self.remote_file_cache_root.lock().unwrap() = root;
+    }
+
+    pub(crate) fn remote_file_cache_root(&self) -> PathBuf {
+        self.remote_file_cache_root.lock().unwrap().clone()
     }
 
     // ---------- 数据空间 ----------
@@ -1349,12 +1367,23 @@ impl WorkManagerService {
 
     pub fn update_site(&self, id: &str, input: IntegrationSiteInput) -> ServiceResult<SiteConfig> {
         validate_site_input(&input)?;
+        let old = self.with_db(|db| db.get_site(id))?;
         let site = self.with_db(|db| db.update_site(id, &input))?;
+        // 改址/停用/换账号后旧缓存不再可信：立即清理，避免继续泄露旧内容。
+        let changed = old.base_url.trim() != site.base_url.trim()
+            || old.enabled != site.enabled
+            || old.account != site.account
+            || old.profile_ref != site.profile_ref;
+        if changed || !site.enabled {
+            let _ = self.invalidate_remote_file_cache_for_site(id);
+        }
         self.notify_changed("site-update");
         Ok(site)
     }
 
     pub fn delete_site(&self, id: &str) -> ServiceResult<()> {
+        // 先清理缓存文件/元数据，再删除站点（外键会级联，但文件需要显式删除）。
+        let _ = self.invalidate_remote_file_cache_for_site(id);
         self.with_db(|db| db.delete_site(id))?;
         self.notify_changed("site-delete");
         Ok(())

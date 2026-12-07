@@ -6,11 +6,20 @@ pub mod time;
 pub mod zentao;
 
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 use crate::models::integration::{
     CliProbe, CreateRemoteTaskPayload, ExecutionInfo, RemoteTaskData, RemoteTaskPage, SiteConfig,
     SyncScope, ZenTaoContext,
 };
+
+/// 受控下载返回的原始响应。响应体已由传输层限制在调用方给出的字节上限内。
+#[derive(Clone, Debug)]
+pub struct FetchedRemoteFile {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub bytes: Vec<u8>,
+}
 
 /// 适配器错误。`ambiguous` 表示远端结果未知（超时/连接中断），
 /// 发布流程必须据此标记 unknown，不能盲目重发。
@@ -94,4 +103,22 @@ pub trait ZenTaoAdapter: Send + Sync {
         site: &SiteConfig,
         execution_id: i64,
     ) -> Result<ZenTaoContext, AdapterError>;
+
+    /// 受控读取远端附件（仅供站内图片按需加载）。
+    ///
+    /// 实现必须以固定 API 路径 + 已配置站点 origin 构造请求，禁止跟随重定向、
+    /// 禁止转发凭据到其他 origin，并在 `max_bytes` 处截断/报错。默认实现表示
+    /// 该适配器不支持下载。
+    fn fetch_file(
+        &self,
+        _site: &SiteConfig,
+        _file_id: &str,
+        _max_bytes: u64,
+        _timeout: Duration,
+    ) -> Result<FetchedRemoteFile, AdapterError> {
+        Err(AdapterError::non_retryable(
+            "REMOTE_FILE_UNSUPPORTED",
+            "当前适配器不支持受控下载",
+        ))
+    }
 }

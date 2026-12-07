@@ -572,6 +572,193 @@ impl ZenTaoAdapter for CliZenTaoAdapter {
             fetched_at: chrono::Utc::now().to_rfc3339(),
         })
     }
+
+    /// 受控读取站内附件：通过官方 SDK 的 profile provider 在子进程中取登录态，
+    /// token 不进入本进程、不写日志。脚本经 stdin 传入，避免临时脚本文本与路径注入。
+    fn fetch_file(
+        &self,
+        site: &SiteConfig,
+        file_id: &str,
+        max_bytes: u64,
+        timeout: Duration,
+    ) -> Result<crate::integrations::FetchedRemoteFile, AdapterError> {
+        let cli = self.cli()?;
+        let sdk_entry = resolve_sdk_entry(&cli);
+        let out_path =
+            std::env::temp_dir().join(format!("wm-remote-file-{}.bin", uuid::Uuid::new_v4()));
+        let out_path_text = out_path.to_string_lossy().to_string();
+
+        let mut cmd = Command::new(&cli.program);
+        cmd.arg("--input-type=module");
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.env("NO_COLOR", "1")
+            .env("WM_FILE_SITE_URL", site.base_url.trim())
+            .env("WM_FILE_FILE_ID", file_id)
+            .env("WM_FILE_MAX_BYTES", max_bytes.to_string())
+            .env("WM_FILE_TIMEOUT_MS", timeout.as_millis().to_string())
+            .env("WM_FILE_OUT", &out_path_text)
+            .env("WM_FILE_ACCOUNT", site.account.as_deref().unwrap_or(""));
+        if let Some(profile) = site.profile_ref.as_deref().filter(|v| !v.trim().is_empty()) {
+            cmd.env("WM_FILE_PROFILE", profile);
+        }
+        if let Some(sdk) = sdk_entry {
+            cmd.env("WM_FILE_SDK", sdk.to_string_lossy().to_string());
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            AdapterError::non_retryable(
+                "REMOTE_UNAVAILABLE",
+                format!("无法启动附件读取进程（{}）：{e}", cli.display()),
+            )
+        })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let helper = include_str!("zentao_file_helper.mjs");
+            let _ = stdin.write_all(helper.as_bytes());
+        }
+
+        let mut stdout = child.stdout.take().expect("stdout piped");
+        let mut stderr = child.stderr.take().expect("stderr piped");
+        let out_handle = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = stdout.read_to_string(&mut s);
+            s
+        });
+        let err_handle = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = stderr.read_to_string(&mut s);
+            s
+        });
+
+        let deadline = Instant::now() + timeout;
+        let mut timed_out = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        timed_out = true;
+                        break child.wait().map_err(|e| {
+                            AdapterError::non_retryable("REMOTE_UNAVAILABLE", e.to_string())
+                        })?;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    return Err(AdapterError::non_retryable(
+                        "REMOTE_UNAVAILABLE",
+                        e.to_string(),
+                    ));
+                }
+            }
+        };
+        let out = out_handle.join().unwrap_or_default();
+        let err = err_handle.join().unwrap_or_default();
+        let _ = std::fs::remove_file(format!("{}.part", out_path_text));
+
+        if timed_out {
+            let _ = std::fs::remove_file(&out_path);
+            return Err(AdapterError::new(
+                "REMOTE_UNAVAILABLE",
+                format!("读取远端附件超过 {} ms", timeout.as_millis()),
+            ));
+        }
+
+        // 助手只输出一行安全 JSON（不含 token/正文）。
+        let line = out
+            .lines()
+            .rev()
+            .find(|l| l.trim_start().starts_with('{'))
+            .unwrap_or("")
+            .trim();
+        let parsed: Option<Value> = serde_json::from_str(line).ok();
+        if let Some(value) = &parsed {
+            if value.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                let code = value
+                    .get("code")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("REMOTE_UNAVAILABLE");
+                let message = value
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("读取远端附件失败");
+                let _ = std::fs::remove_file(&out_path);
+                return Err(map_file_helper_error(code, message));
+            }
+        }
+
+        if !status.success() {
+            let _ = std::fs::remove_file(&out_path);
+            let msg = sanitize(&err, 300);
+            return Err(AdapterError::new(
+                "REMOTE_UNAVAILABLE",
+                if msg.is_empty() {
+                    format!("附件读取进程退出码 {}", status.code().unwrap_or(-1))
+                } else {
+                    msg
+                },
+            ));
+        }
+
+        let bytes = std::fs::read(&out_path).map_err(|e| {
+            AdapterError::new("REMOTE_UNAVAILABLE", format!("无法读取附件临时文件：{e}"))
+        })?;
+        let _ = std::fs::remove_file(&out_path);
+        if bytes.len() as u64 > max_bytes {
+            return Err(AdapterError::non_retryable(
+                "TOO_LARGE",
+                format!("远端附件超过本次上限 {} 字节", max_bytes),
+            ));
+        }
+        let content_type = parsed
+            .as_ref()
+            .and_then(|v| v.get("contentType"))
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string())
+            .filter(|v| !v.trim().is_empty());
+        Ok(crate::integrations::FetchedRemoteFile {
+            status: 200,
+            content_type,
+            bytes,
+        })
+    }
+}
+
+fn map_file_helper_error(code: &str, message: &str) -> AdapterError {
+    let message = sanitize(message, 300);
+    match code {
+        "AUTH_REQUIRED"
+        | "FORBIDDEN"
+        | "NOT_FOUND"
+        | "TOO_LARGE"
+        | "UNSUPPORTED_MEDIA_TYPE"
+        | "REMOTE_FILE_UNSUPPORTED"
+        | "VALIDATION_ERROR" => AdapterError::non_retryable(code, message),
+        _ => AdapterError::new("REMOTE_UNAVAILABLE", message),
+    }
+}
+
+/// 从 CLI 入口推导官方 SDK 的绝对路径；找不到时让助手回退到裸模块解析。
+fn resolve_sdk_entry(cli: &CliCommand) -> Option<PathBuf> {
+    let entry = cli.entry.as_ref()?;
+    let cli_dir = entry.parent()?.parent()?;
+    let candidates = [
+        cli_dir
+            .join("node_modules")
+            .join("zentao-api")
+            .join("dist")
+            .join("index.js"),
+        cli_dir
+            .parent()?
+            .join("zentao-api")
+            .join("dist")
+            .join("index.js"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 // ---------- CLI 解析 ----------

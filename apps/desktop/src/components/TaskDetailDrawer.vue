@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
-import type { Task, TaskStatus, TaskUpdateInput, TaskContentView } from '../types/task';
+import type { Task, TaskStatus, TaskUpdateInput, TaskContentView, TaskContentAttachment } from '../types/task';
 import { useTaskStore } from '../stores/taskStore';
 import { useUiStore } from '../stores/uiStore';
 import { useProjectStore } from '../stores/projectStore';
@@ -82,6 +82,7 @@ watch(
       showRaw.value = false;
       conflictDismissed.value = false;
       contentView.value = null;
+      resetZentaoImages();
       // 切到「阅读」先看内容；loadContent 会为纯本地空任务自动切到编辑。
       mode.value = 'read';
     }
@@ -235,6 +236,76 @@ const externalAttachments = computed(() =>
   (contentView.value?.attachments ?? []).filter((a) => a.source === 'external')
 );
 
+// ---------- 禅道图片按需读取（受控资源 → Blob URL） ----------
+// 不直接 <img src="远端 URL">：只通过后端受控命令取回字节，前端转 Blob URL 展示；
+// 切任务/卸载时统一 revoke，避免内存泄漏；每次请求带序号，迟到响应直接丢弃。
+const zentaoImageUrls = ref<Record<string, string>>({});
+const zentaoImageLoading = ref<Record<string, boolean>>({});
+const zentaoImageErrors = ref<Record<string, string>>({});
+// 全局代次：切任务/卸载时递增，任何旧请求立即过期；每个附件再有独立序号防重复点击。
+let imageGeneration = 0;
+const imageRequestSeq: Record<string, number> = {};
+
+function resetZentaoImages() {
+  imageGeneration++;
+  for (const url of Object.values(zentaoImageUrls.value)) {
+    try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+  }
+  zentaoImageUrls.value = {};
+  zentaoImageLoading.value = {};
+  zentaoImageErrors.value = {};
+  for (const key of Object.keys(imageRequestSeq)) delete imageRequestSeq[key];
+}
+
+function base64ToBlobUrl(base64: string, mime: string): string {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return URL.createObjectURL(new Blob([bytes], { type: mime || 'application/octet-stream' }));
+}
+
+function attachmentErrorMessage(e: any): string {
+  const code = String(e?.code ?? e?.message ?? '');
+  if (code.includes('AUTH_REQUIRED')) {
+    return '禅道登录态无效或未登录：请先运行 zentao login 登录该站点后重试';
+  }
+  if (code.includes('FORBIDDEN')) return '当前账号无权读取该附件';
+  if (code.includes('NOT_FOUND')) return '远端附件不存在（可能已被删除）';
+  if (code.includes('TOO_LARGE')) return '图片超过大小上限，已拒绝加载';
+  if (code.includes('UNSUPPORTED_MEDIA_TYPE')) {
+    return '远端返回的不是受支持的图片（可能是登录页或可执行内容）';
+  }
+  if (code.includes('DATA_SPACE_CHANGED')) return '数据空间已切换，请重试';
+  if (code.includes('REMOTE_UNAVAILABLE')) return '暂时无法连接禅道，请稍后重试';
+  return e?.message || '加载失败，请重试';
+}
+
+async function loadZentaoImage(att: TaskContentAttachment) {
+  const id = task.value?.id;
+  if (!id || zentaoImageUrls.value[att.id] || zentaoImageLoading.value[att.id]) return;
+  const generation = imageGeneration;
+  const seq = (imageRequestSeq[att.id] ?? 0) + 1;
+  imageRequestSeq[att.id] = seq;
+  zentaoImageLoading.value = { ...zentaoImageLoading.value, [att.id]: true };
+  zentaoImageErrors.value = { ...zentaoImageErrors.value, [att.id]: '' };
+  try {
+    const image = await api.getTaskAttachment(id, att.id);
+    if (generation !== imageGeneration || imageRequestSeq[att.id] !== seq || task.value?.id !== id) return;
+    const url = base64ToBlobUrl(image.data_base64, image.mime);
+    zentaoImageUrls.value = { ...zentaoImageUrls.value, [att.id]: url };
+  } catch (e: any) {
+    if (generation !== imageGeneration || imageRequestSeq[att.id] !== seq || task.value?.id !== id) return;
+    zentaoImageErrors.value = {
+      ...zentaoImageErrors.value,
+      [att.id]: attachmentErrorMessage(e),
+    };
+  } finally {
+    if (generation === imageGeneration && imageRequestSeq[att.id] === seq && task.value?.id === id) {
+      zentaoImageLoading.value = { ...zentaoImageLoading.value, [att.id]: false };
+    }
+  }
+}
+
 async function loadContent(includeRaw = false) {
   const id = task.value?.id;
   const seq = ++loadSeq;
@@ -250,6 +321,10 @@ async function loadContent(includeRaw = false) {
     // 迟到的旧响应必须直接丢弃，不能覆盖当前任务的正文/附件。
     if (seq !== loadSeq || task.value?.id !== id) return;
     contentView.value = view;
+    // 已缓存的站内图片自动展示（本地读取，无网络）；未缓存的由用户点击按需拉取。
+    for (const att of view.attachments) {
+      if (att.source === 'zentao' && att.cache_state === 'cached') loadZentaoImage(att);
+    }
     // 首次加载时决定默认模式：空正文的纯本地任务直接进入编辑。
     const fmt = view.content_format;
     const hasBody = !!(view.normalized_markdown || '').trim();
@@ -544,6 +619,7 @@ onBeforeUnmount(() => {
   // 卸载前把还没落库的描述存下来
   saveDescription();
   destroyVditor();
+  resetZentaoImages();
 });
 </script>
 
@@ -832,32 +908,65 @@ onBeforeUnmount(() => {
                   >{{ contentView.raw_remote_html }}</pre>
                 </div>
 
-                <!-- 禅道站内图片：结构化占位卡片，不直接加载裂图 -->
+                <!-- 禅道站内图片：受控按需读取，不直接 <img src="远端 URL"> -->
                 <div v-if="zentaoAttachments.length" class="mt-3 space-y-1.5">
                   <div class="text-[11px] text-slate-400">禅道图片附件（{{ zentaoAttachments.length }}）</div>
                   <div
                     v-for="att in zentaoAttachments"
                     :key="att.id"
-                    class="flex items-center gap-2 rounded-lg border border-slate-100 bg-slate-50/70 px-2.5 py-2"
+                    class="rounded-lg border border-slate-100 bg-slate-50/70 overflow-hidden"
                   >
-                    <ImageIcon class="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
-                    <div class="min-w-0 flex-1">
-                      <div class="text-[12px] text-slate-700 truncate">
-                        {{ att.filename || ('附件 #' + (att.file_id || att.id)) }}
+                    <div class="flex items-center gap-2 px-2.5 py-2">
+                      <ImageIcon class="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
+                      <div class="min-w-0 flex-1">
+                        <div class="text-[12px] text-slate-700 truncate">
+                          {{ att.filename || ('附件 #' + (att.file_id || att.id)) }}
+                        </div>
+                        <div class="text-[10px] text-slate-400">
+                          fileID {{ att.file_id || '未知' }} ·
+                          {{ att.cache_state === 'cached' ? '已缓存' : '可按需读取（需已登录禅道）' }}
+                        </div>
                       </div>
-                      <div class="text-[10px] text-slate-400">
-                        fileID {{ att.file_id || '未知' }} · 需登录禅道查看
+                      <div class="flex items-center gap-1 flex-shrink-0">
+                        <button
+                          v-if="!zentaoImageUrls[att.id] && !zentaoImageLoading[att.id]"
+                          @click="loadZentaoImage(att)"
+                          :disabled="!att.can_fetch"
+                          class="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                          title="通过应用受控通道读取（不直接访问远端 URL）"
+                        >
+                          <ImageIcon class="w-3 h-3" />
+                          <span>{{ att.cache_state === 'cached' ? '显示图片' : '加载图片' }}</span>
+                        </button>
+                        <button
+                          v-if="att.remote_url"
+                          @click="openRemote(att.remote_url)"
+                          class="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-indigo-600 bg-white border border-indigo-100 hover:bg-indigo-50"
+                          title="在系统浏览器中打开（需已登录禅道）"
+                        >
+                          <ExternalLink class="w-3 h-3" />
+                          <span>在浏览器打开</span>
+                        </button>
                       </div>
                     </div>
-                    <button
-                      v-if="att.remote_url"
-                      @click="openRemote(att.remote_url)"
-                      class="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-indigo-600 bg-white border border-indigo-100 hover:bg-indigo-50 flex-shrink-0"
-                      title="在系统浏览器中打开（需已登录禅道）"
-                    >
-                      <ExternalLink class="w-3 h-3" />
-                      <span>在浏览器打开查看</span>
-                    </button>
+                    <div v-if="zentaoImageLoading[att.id]" class="px-2.5 pb-2 text-[11px] text-slate-400">
+                      正在读取图片…
+                    </div>
+                    <div v-else-if="zentaoImageErrors[att.id]" class="px-2.5 pb-2 text-[11px] text-rose-600">
+                      {{ zentaoImageErrors[att.id] }}
+                      <button @click="loadZentaoImage(att)" class="ml-1 underline hover:text-rose-700">重试</button>
+                    </div>
+                    <div v-else-if="zentaoImageUrls[att.id]" class="px-2.5 pb-2">
+                      <img
+                        :src="zentaoImageUrls[att.id]"
+                        :alt="att.filename || ('附件 #' + (att.file_id || att.id))"
+                        loading="lazy"
+                        class="max-h-72 w-auto rounded-md border border-slate-200 bg-white"
+                      />
+                      <div class="text-[10px] text-slate-400 mt-1">
+                        {{ att.mime || '图片' }} · {{ att.cached_size_bytes || att.size_bytes || '—' }} 字节 · 受控读取
+                      </div>
+                    </div>
                   </div>
                 </div>
 

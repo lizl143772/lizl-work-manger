@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { Task, Project, TaskPage, TaskCountsSummary, CreateTaskInput, TaskQuery, CreateProjectInput, UpdateProjectInput, TaskStatus, TaskUpdateInput, DailyActivity, TaskStats, AppInfo, TaskContentView } from '../types/task';
+import type { Task, Project, TaskPage, TaskCountsSummary, CreateTaskInput, TaskQuery, CreateProjectInput, UpdateProjectInput, TaskStatus, TaskUpdateInput, DailyActivity, TaskStats, AppInfo, TaskContentView, TaskAttachmentImage } from '../types/task';
 import type { PasswordEntry, PasswordPage, PasswordCategory, CreatePasswordInput, UpdatePasswordInput, PasswordQuery } from '../types/password';
 import type {
   BindRemoteTaskInput, BindRemoteTaskResult, CliProbe, ExecutionInfo, IntegrationConfig,
@@ -22,6 +22,9 @@ export const api = {
   /** 采用远端保真正文（仅在用户显式确认后） */
   adoptRemoteContent: (taskId: string, expectedRevision?: number) =>
     invoke<Task>('adopt_remote_content', { taskId, expectedRevision }),
+  /** 按需读取禅道站内图片（受控下载/缓存）；返回 base64 由页面转 Blob URL */
+  getTaskAttachment: (taskId: string, attachmentId: string, maxBytes?: number) =>
+    invoke<TaskAttachmentImage>('get_task_attachment', { taskId, attachmentId, maxBytes: maxBytes ?? null }),
   createTask: (input: CreateTaskInput) => invoke<Task>('create_task', { input }),
   updateTaskStatus: (taskId: string, status: TaskStatus) => invoke<Task>('update_task_status', { taskId, status }),
   updateTaskPriority: (taskId: string, priority: number) => invoke<Task>('update_task_priority', { taskId, priority }),

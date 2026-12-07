@@ -669,6 +669,13 @@ impl Database {
             }
         }
 
+        let cached_files = match site_id.as_deref() {
+            Some(sid) => self
+                .list_remote_file_cache_for_site(sid)
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+
         Ok(crate::services::content::ContentSource {
             task_id: task_id.to_string(),
             description,
@@ -681,6 +688,7 @@ impl Database {
             site_id,
             site_base_url,
             remote_files,
+            cached_files,
         })
     }
 
@@ -2489,8 +2497,8 @@ mod tests {
 
         assert_eq!(
             db.schema_version().expect("schema version"),
-            14,
-            "schema 版本应升到 14（v13 来源 origin，v14 统一内容模型）"
+            15,
+            "schema 版本应升到 15（v13 来源 origin，v14 统一内容模型，v15 远端图片缓存）"
         );
 
         let columns: i64 = db
@@ -3119,7 +3127,7 @@ mod tests {
 
         // 真实重跑 v14 迁移 + Rust 回填。
         let db = Database::new(&path).expect("reopen v13 -> v14");
-        assert_eq!(db.schema_version().unwrap(), 14);
+        assert_eq!(db.schema_version().unwrap(), 15);
         assert_legacy_content_backfill(&db, &equal, &edited, &local);
 
         drop(db);
@@ -3134,7 +3142,7 @@ mod tests {
         downgrade_below_v14(&path, true);
 
         let db = Database::new(&path).expect("reopen v12 -> v14");
-        assert_eq!(db.schema_version().unwrap(), 14, "v13 与 v14 应一次补齐");
+        assert_eq!(db.schema_version().unwrap(), 15, "v13/v14/v15 应一次补齐");
         assert_legacy_content_backfill(&db, &equal, &edited, &local);
 
         drop(db);

@@ -60,7 +60,7 @@
 │       └── storage/
 │           ├── db.rs        # Database 结构体，封装任务/项目/密码 SQL
 │           ├── integration.rs # 集成表：站点/范围/远端链接/快照/作业/outbox/操作
-│           └── schema.rs    # 版本化迁移（schema_migrations 表，当前 version 14）
+│           └── schema.rs    # 版本化迁移（schema_migrations 表，当前 version 15）
 ├── crates/wm-mcp/           # 应用 MCP：协议、工具定义、loopback HTTP（Bearer/Host/Origin）
 ├── crates/work-manager-mcp/ # stdio 桥：读取 mcp.json 转发到 loopback，不打开 SQLite
 ├── src-tauri/               # Tauri 壳（package name: "lizl-work-manager"）
@@ -115,11 +115,16 @@ cargo build
   - 用户选择的路径持久化在应用配置目录的 `db_path.txt`（`src-tauri/src/config.rs` 管理），启动时读取；配置指向的文件已不存在时回落到默认位置，并在设置页提示。
   - 默认位置：开发（`debug_assertions`）为 `../data/tasks.dev.db`（相对 src-tauri 工作目录，即仓库根 `data/tasks.dev.db`）；发布为 `app_data_dir()/data/tasks.db`。
   - 切换是**运行期生效**的：`set_db_path` 先试开新库（打不开就报错、当前连接不动），成功后再写配置并替换 `AppState.db` 里的连接；前端拿到结果要整体重拉一遍数据。
-- **数据库迁移**：`storage/schema.rs` 用 `schema_migrations` 表做线性版本迁移（当前到 **version 14**：v2 attachments、v3 time_spent、v4 完成时间索引、v5 回收站索引、v6 started_at、v7 历史数据回填、v8 password_entries 表、v9 tasks.parent_id 子任务、v10 禅道集成表 + tasks.revision/personal_note + data_space_meta、v11 站点时区 + unknown 解除审计字段 + sync_jobs 快照/警告、v12 重核轮转/诊断字段、v13 remote_links.origin 来源标识、v14 tasks.content_format/raw_remote_html/content_hash/last_synced_desc_hash/remote_desc_conflict 统一内容模型）。v13 历史值 NULL 展示为 unknown，仅按 succeeded 发布 outbox 回填可证实的 published；v14 存量 `content_format` 由 `Database::backfill_content_metadata`（Rust，迁移后、可重复运行）按「无链接=markdown / 与快照 desc 完全一致=html / 否则 unknown」安全回填，**绝不一刀切 html**。新增 schema 变更时追加一个 `if version < N { ... }` 块，不要修改已有块。
+- **数据库迁移**：`storage/schema.rs` 用 `schema_migrations` 表做线性版本迁移（当前到 **version 15**：v2 attachments、v3 time_spent、v4 完成时间索引、v5 回收站索引、v6 started_at、v7 历史数据回填、v8 password_entries 表、v9 tasks.parent_id 子任务、v10 禅道集成表 + tasks.revision/personal_note + data_space_meta、v11 站点时区 + unknown 解除审计字段 + sync_jobs 快照/警告、v12 重核轮转/诊断字段、v13 remote_links.origin 来源标识、v14 tasks.content_format/raw_remote_html/content_hash/last_synced_desc_hash/remote_desc_conflict 统一内容模型、v15 remote_file_cache 远端图片缓存元数据）。v13 历史值 NULL 展示为 unknown，仅按 succeeded 发布 outbox 回填可证实的 published；v14 存量 `content_format` 由 `Database::backfill_content_metadata`（Rust，迁移后、可重复运行）按「无链接=markdown / 与快照 desc 完全一致=html / 否则 unknown」安全回填，**绝不一刀切 html**。新增 schema 变更时追加一个 `if version < N { ... }` 块，不要修改已有块。
 - **统一内容模型（v14）**：`description` 是唯一的「当前编辑基准」；`content_format` 显式声明其真实格式（`html`/`markdown`/`plain`/`unknown`），`raw_remote_html` 保存远端保真 HTML，`content_hash` 是 `(content_format, description)` 的 SHA-256，`last_synced_desc_hash` 记录上次从远端落地时的指纹，`remote_desc_conflict` 标记「远端正文变化但本地也编辑过」。派生视图（`normalized_markdown`）严格按需从 `(content_format, description, site_id, base_url)` 计算，**不回写 `description`**；如做缓存必须以 `(content_hash, converter_version)` 校验失效（当前 `CONVERTER_VERSION=1`，MVP 不落缓存）。
   - 同步写入口径：新导入写 `html` + raw + 双指纹；远端 desc 未变完全不动本地正文；远端变化且本地未编辑才采用；远端变化且本地已编辑只更新 raw 并置冲突，绝不静默覆盖。本地保存（页面/MCP）显式写 `markdown`（或 `plain`）并重算指纹；**本地写拒绝 `html`**。
   - HTML 解析使用 `dom_query`（html5ever）+ `sha2`，必须覆盖真实探测到的三种禅道图片形态（`{N.ext}`+alt、外包 `<a>`、已展开 `src`），统一改写为 `![附件 #N](zentao-file://<site_id>/N.ext)`；解析不出 fileID 的站内图保留明确占位，外站图保留标准 Markdown 并标记 `external`，**绝不静默删图、不用正则硬拼 HTML**。
   - 发布方向：`prepare_publish` 在预览阶段把本地 `markdown`/`plain` 正文转换为基础安全 HTML 后写入 `normalized_payload` 并给出 warning，预览看到的就是实际发给禅道 `--desc` 的内容；预览/幂等/权限链路不变。
+
+- **受控远端图片读取（v15，item114）**：站内图片唯一入口是 `WorkManagerService::fetch_task_attachment(task_id, attachment_id, max_bytes?)`（页面命令 `get_task_attachment`、MCP `wm_get_attachment` 与 `resources/read` 共用）——只接受某任务内容视图里真实存在的 `source=zentao` 附件，**不接受任意 URL/路径或裸 fileID**。真实下载走官方 API v2 `GET <site>/api.php/v2/files/<fileID>/download` + `Token` 请求头；Web 端 `index.php?m=file...` 即使带 Token 也会 302，不得使用。凭据只由官方 `zentao-api` SDK 的 profile provider（`ZentaoClient.fromProfile`，读取本机 `zentao-cli` 的登录 profile）在 `crates/todo-core/src/integrations/zentao_file_helper.mjs` 子进程中取得，token 不进入 Rust 进程、不写日志/正文/MCP 配置；脚本经 stdin 传入，不落地临时脚本。
+  - 安全闸门：只向已配置且启用的站点 origin 发起固定路径请求；`redirect:'manual'` 不跟随重定向；流式读取在 2 MiB 默认/5 MiB 硬上限处中止；按文件魔数（PNG/JPEG/GIF/WebP/BMP）判定类型，HTML/SVG/文本/JSON 拒绝；声明 `image/*` 与魔数不一致也拒绝。业务失败返回 `AUTH_REQUIRED`/`FORBIDDEN`/`NOT_FOUND`/`TOO_LARGE`/`UNSUPPORTED_MEDIA_TYPE`/`REMOTE_UNAVAILABLE`，不伪装成协议断线。
+  - 缓存：`remote_file_cache` 元数据 + `<app_cache>/remote-files[-dev]/<space_id>/<site_id>/` 不透明文件；按站点/数据空间隔离，原子写 + SHA-256，默认 7 天有效、总容量 64 MiB，站点停用/改址/删除即清理；读缓存前复核任务可见性、站点 origin 与有效期；网络调用不持数据库锁，写缓存前复核 generation，切库在途结果不写新库。
+  - `wm_get_task`/`wm_list_tasks` 仍然只给元数据、不含 base64；`read_state` 为 `cached` 或 `downloadable`，只有 `wm_get_attachment`/`resources/read` 才返回图片字节。本轮不做 OCR、不做附件上传。
 
 - **子任务（`tasks.parent_id`）**：子任务**复用 `tasks` 表**，靠自关联的 `parent_id` 区分（`ON DELETE CASCADE`），因此状态机、开始/完成时间与耗时口径全部与主任务同一套逻辑，不存在第二份实现。只允许一层嵌套（子任务不能再有子任务）。项目继承父任务；换项目时子任务跟着走。
   - **状态不联动**：子任务全部完成**不会**自动把主任务标记完成，只在卡片上给提示，由用户手动改主任务状态。

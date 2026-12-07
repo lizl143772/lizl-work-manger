@@ -77,7 +77,7 @@ pub fn tool_definitions(permissions: &todo_core::McpPermissions) -> Value {
         read_tool(
             "wm_get_task",
             "读取任务",
-            "读取单个任务，默认返回干净、可分页的 normalized Markdown 正文（不是远端原始 HTML），并附 content 元数据与 attachments 结构化元数据（不含任何 base64）。content.source_format 表示原始格式（html/markdown/plain/unknown），local_edited/remote_desc_conflict 提示正文是否在本地编辑过、远端是否也有更新。远端图片为站内占位（read_state=auth_required），用 wm_get_attachment 按需读取元数据/本地图片；不会自动 OCR。include_raw=true 时另按同样字符上限分页返回 raw_remote_html（远端保真原文）。返回 revision 与结构化来源 remote，来源请读 remote.origin/provider，不要从标题或正文猜测。",
+            "读取单个任务，默认返回干净、可分页的 normalized Markdown 正文（不是远端原始 HTML），并附 content 元数据与 attachments 结构化元数据（不含任何 base64）。content.source_format 表示原始格式（html/markdown/plain/unknown），local_edited/remote_desc_conflict 提示正文是否在本地编辑过、远端是否也有更新。远端图片默认只给元数据与 URI（read_state=cached/downloadable，can_fetch=true），需要真实图片时用 wm_get_attachment 按需读取；不会自动 OCR。include_raw=true 时另按同样字符上限分页返回 raw_remote_html（远端保真原文）。返回 revision 与结构化来源 remote，来源请读 remote.origin/provider，不要从标题或正文猜测。",
             json!({"type":"object","properties":{
                 "data_space_id":{"type":"string"},
                 "task_id":{"type":"string"},
@@ -90,7 +90,7 @@ pub fn tool_definitions(permissions: &todo_core::McpPermissions) -> Value {
         read_tool(
             "wm_get_attachment",
             "按需读取附件",
-            "按 wm_get_task 返回的 attachment_id 读取单个附件。source=local 的本地粘贴图片在字节上限内返回 MCP image content（默认 2 MiB，硬上限 5 MiB），超限返回结构化错误，不做未请求的 OCR。source=zentao 的站内图片当前 CLI 无下载能力且需要登录态，返回 read_state=auth_required 与安全只读 remote_url，不伪造图片、不静默失败；source=external 只返回外链。",
+            "按 wm_get_task 返回的 attachment_id 读取单个附件。source=local 的本地粘贴图片与 source=zentao 的站内图片在字节上限内返回 MCP image content（默认 2 MiB，硬上限 5 MiB），超限返回结构化 TOO_LARGE；图片经文件魔数校验，HTML/SVG/文本不会作为位图返回，不做未请求的 OCR。站内图片通过受控通道按需读取：只使用本机 zentao-cli 已登录 profile，AI 无需也不应知道下载地址、cookie、token 或缓存路径；未登录/无权限分别返回 AUTH_REQUIRED/FORBIDDEN 与下一步。source=external 只返回外链。",
             json!({"type":"object","properties":{
                 "data_space_id":{"type":"string"},
                 "task_id":{"type":"string"},
@@ -657,7 +657,7 @@ fn get_task(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
             })
             .collect();
         format!(
-            "共 {} 个附件：{}；附件不会内联 base64，请用 wm_get_attachment 按需读取（禅道图片需登录，返回 auth_required 与只读链接）",
+            "共 {} 个附件：{}；附件不会内联 base64，请用 wm_get_attachment 按需读取（站内图片需要已登录的 zentao-cli profile，未登录会返回 AUTH_REQUIRED）",
             view.attachments.len(),
             ids.join("、")
         )
@@ -736,14 +736,18 @@ pub struct AttachmentRead {
     pub attachment: todo_core::AttachmentMeta,
     pub size_bytes: Option<u64>,
     pub mime: Option<String>,
-    /// 仅 local 图片在大小上限内才有值。
+    /// 本地图片或已受控拉取的站内图片才有值。
     pub data_base64: Option<String>,
     pub read_state: String,
     pub remote_url: Option<String>,
+    pub sha256: Option<String>,
+    pub from_cache: bool,
     pub message: String,
+    /// 业务失败（AUTH_REQUIRED/FORBIDDEN/TOO_LARGE/…）；不伪装成协议断线。
+    pub error: Option<ServiceError>,
 }
 
-/// 按需读取附件。绝不下载远端图片、不读取凭据、不做 OCR。
+/// 按需读取附件。站内图片走受控下载；绝不读取或输出凭据、不做 OCR。
 pub fn read_attachment(
     service: &Arc<WorkManagerService>,
     task_id: &str,
@@ -790,10 +794,19 @@ pub fn read_attachment(
                     data_base64: None,
                     read_state: "too_large".into(),
                     remote_url: None,
+                    sha256: None,
+                    from_cache: false,
                     message: format!(
                         "附件约 {} 字节，超过本次上限 {} 字节；可提高 max_bytes（硬上限 5 MiB）",
                         size, limit
                     ),
+                    error: Some(ServiceError::new(
+                        "ATTACHMENT_TOO_LARGE",
+                        format!(
+                            "附件约 {} 字节，超过本次上限 {} 字节；可提高 max_bytes（硬上限 5 MiB）",
+                            size, limit
+                        ),
+                    )),
                 });
             }
             Ok(AttachmentRead {
@@ -803,18 +816,50 @@ pub fn read_attachment(
                 data_base64: Some(data),
                 read_state: "inline_base64".into(),
                 remote_url: None,
+                sha256: None,
+                from_cache: false,
                 message: format!("返回本地图片（约 {} 字节）", size),
+                error: None,
             })
         }
-        "zentao" => Ok(AttachmentRead {
-            attachment: attachment.clone(),
-            size_bytes: attachment.size_bytes,
-            mime: attachment.mime.clone(),
-            data_base64: None,
-            read_state: "auth_required".into(),
-            remote_url: attachment.remote_url.clone(),
-            message: "该图片位于禅道附件接口，需要登录态，当前 CLI 0.4.4 无下载命令；请用 remote_url 在已登录浏览器中查看。应用不会读取凭据、不会伪造图片。".into(),
-        }),
+        "zentao" => match service.fetch_task_attachment(task_id, attachment_id, Some(limit)) {
+            Ok(fetched) => Ok(AttachmentRead {
+                attachment: attachment.clone(),
+                size_bytes: Some(fetched.size_bytes),
+                mime: Some(fetched.mime.clone()),
+                data_base64: Some(todo_core::services::remote_file::base64_encode(
+                    &fetched.data,
+                )),
+                read_state: fetched.read_state.clone(),
+                remote_url: attachment.remote_url.clone(),
+                sha256: Some(fetched.sha256.clone()),
+                from_cache: fetched.from_cache,
+                message: format!(
+                    "已{}禅道图片（{}，{} 字节，sha256 {}）。",
+                    if fetched.from_cache {
+                        "从本地缓存读取"
+                    } else {
+                        "受控下载"
+                    },
+                    fetched.mime,
+                    fetched.size_bytes,
+                    &fetched.sha256[..16.min(fetched.sha256.len())]
+                ),
+                error: None,
+            }),
+            Err(err) => Ok(AttachmentRead {
+                attachment: attachment.clone(),
+                size_bytes: attachment.size_bytes,
+                mime: attachment.mime.clone(),
+                data_base64: None,
+                read_state: err.code.to_ascii_lowercase(),
+                remote_url: attachment.remote_url.clone(),
+                sha256: None,
+                from_cache: false,
+                message: err.message.clone(),
+                error: Some(err),
+            }),
+        },
         _ => Ok(AttachmentRead {
             attachment: attachment.clone(),
             size_bytes: attachment.size_bytes,
@@ -822,7 +867,10 @@ pub fn read_attachment(
             data_base64: None,
             read_state: "external_url".into(),
             remote_url: attachment.remote_url.clone(),
+            sha256: None,
+            from_cache: false,
             message: "外站图片仅提供链接，不代理下载".into(),
+            error: None,
         }),
     }
 }
@@ -841,11 +889,30 @@ fn get_attachment(handler: &McpHandler, args: &Value) -> Result<Value, ServiceEr
         "read_state": read.read_state,
         "mime": read.mime,
         "size_bytes": read.size_bytes,
+        "sha256": read.sha256,
+        "from_cache": read.from_cache,
         "remote_url": read.remote_url,
         "message": read.message,
     });
-    match (read.read_state.as_str(), read.data_base64) {
-        ("inline_base64", Some(data)) => {
+    if let Some(err) = read.error {
+        // 业务失败也保留附件元数据与稳定错误码在 structuredContent 顶层，
+        // 文本模型可直接读到 read_state / error.code / next_action。
+        let message = err.message.clone();
+        let mut structured = structured;
+        if let Some(obj) = structured.as_object_mut() {
+            obj.insert(
+                "error".into(),
+                serde_json::to_value(&err).unwrap_or(Value::Null),
+            );
+        }
+        return Ok(json!({
+            "content": [{"type": "text", "text": message}],
+            "structuredContent": structured,
+            "isError": true
+        }));
+    }
+    match read.data_base64 {
+        Some(data) => {
             let mime = read
                 .mime
                 .clone()
@@ -859,12 +926,7 @@ fn get_attachment(handler: &McpHandler, args: &Value) -> Result<Value, ServiceEr
                 "isError": false
             }))
         }
-        ("too_large", _) => Ok(tool_error_with(
-            service,
-            ServiceError::new("ATTACHMENT_TOO_LARGE", read.message.clone()),
-            structured,
-        )),
-        _ => Ok(tool_ok(structured, &read.message)),
+        None => Ok(tool_ok(structured, &read.message)),
     }
 }
 

@@ -183,6 +183,17 @@ pub fn run() {
                 adapter,
                 registry_path,
             )?;
+            // 远端图片缓存：开发/正式分开，避免测试数据污染正式缓存。
+            let cache_root = if cfg!(debug_assertions) {
+                std::env::temp_dir().join("wm-remote-files-dev")
+            } else {
+                app.path()
+                    .app_cache_dir()
+                    .map(|dir| dir.join("remote-files"))
+                    .unwrap_or_else(|_| std::env::temp_dir().join("wm-remote-files"))
+            };
+            service.set_remote_file_cache_root(cache_root);
+            let _ = service.cleanup_remote_file_cache();
             let service = Arc::new(service);
 
             // 后台同步 / MCP 写入后通知页面刷新受影响视图。
@@ -305,6 +316,7 @@ pub fn run() {
             commands::task_cmd::get_task,
             commands::task_cmd::get_task_content,
             commands::task_cmd::adopt_remote_content,
+            commands::task_cmd::get_task_attachment,
             commands::task_cmd::create_task,
             commands::task_cmd::update_task_status,
             commands::task_cmd::update_task_priority,
