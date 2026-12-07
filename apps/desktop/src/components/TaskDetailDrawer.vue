@@ -215,6 +215,8 @@ const contentLoading = ref(false);
 const mode = ref<'read' | 'edit'>('read');
 const showRaw = ref(false);
 const conflictDismissed = ref(false);
+/** 内容请求序号：切任务/重载时递增，过期响应必须丢弃，避免跨任务串写/串显。 */
+let loadSeq = 0;
 
 const readHtml = computed(() => {
   const view = contentView.value;
@@ -235,29 +237,56 @@ const externalAttachments = computed(() =>
 
 async function loadContent(includeRaw = false) {
   const id = task.value?.id;
+  const seq = ++loadSeq;
   if (!id) {
     contentView.value = null;
+    contentLoading.value = false;
     return;
   }
   contentLoading.value = true;
   try {
-    contentView.value = await api.getTaskContent(id, includeRaw);
+    const view = await api.getTaskContent(id, includeRaw);
+    // 竞态守卫：请求期间可能已切换任务或发起了更新的一次加载，
+    // 迟到的旧响应必须直接丢弃，不能覆盖当前任务的正文/附件。
+    if (seq !== loadSeq || task.value?.id !== id) return;
+    contentView.value = view;
     // 首次加载时决定默认模式：空正文的纯本地任务直接进入编辑。
-    const fmt = contentView.value?.content_format;
-    const hasBody = !!(contentView.value?.normalized_markdown || '').trim();
-    if (!contentView.value || (!hasBody && !task.value?.remote && fmt !== 'html')) {
+    const fmt = view.content_format;
+    const hasBody = !!(view.normalized_markdown || '').trim();
+    if (!hasBody && !task.value?.remote && fmt !== 'html') {
       mode.value = 'edit';
     }
   } catch {
+    if (seq !== loadSeq || task.value?.id !== id) return;
     contentView.value = null;
   } finally {
-    contentLoading.value = false;
+    // 只有最新请求才能关闭加载态；旧响应不能把新请求的 loading 提前清掉。
+    if (seq === loadSeq && task.value?.id === id) contentLoading.value = false;
   }
 }
 
+/** 源格式是否需要后端归一化正文（html/unknown 绝不能用原始 description 兜底）。 */
+function needsDerivedContent(format: string | null | undefined): boolean {
+  return format === 'html' || format === 'unknown';
+}
+
 async function enterEdit() {
-  // 先确保已拿到后端归一化正文，避免 HTML 源在内容未加载时把原始 HTML 灌进 Vditor。
+  // 加载在途时禁止切换编辑态，避免拿到不完整/过期的 contentView。
+  if (contentLoading.value) return;
+  const targetId = task.value?.id;
+  if (!targetId) return;
   if (!contentView.value) await loadContent();
+  // 等待期间任务可能已切换，不能把 A 的内容带进 B 的编辑器。
+  if (task.value?.id !== targetId) return;
+
+  const view = contentView.value;
+  const format = view?.content_format ?? task.value?.content_format ?? 'unknown';
+  // R2：html/unknown 源加载失败时绝不回退原始 HTML，保持阅读态并提示重试。
+  if (needsDerivedContent(format) && (!view || view.task_id !== targetId)) {
+    uiStore.showMessage('正文加载失败，暂时无法编辑，请重试', 'error');
+    mode.value = 'read';
+    return;
+  }
   mode.value = 'edit';
 }
 
@@ -457,13 +486,22 @@ async function createVditor() {
   destroyVditor();
   await nextTick();
   if (!vditorContainer.value) return;
-  // 编辑基准始终是 Markdown：HTML 源首次编辑先用后端派生的 normalized_markdown，
-  // 绝不把远端原始 HTML 灌进 Vditor。
+  // 编辑基准始终是 Markdown：HTML/unknown 源必须使用后端派生的 normalized_markdown，
+  // 加载失败时绝不回退到原始 HTML 兜底。
+  const targetId = task.value?.id;
   const view = contentView.value;
-  const source =
-    view && (view.content_format === 'html' || view.content_format === 'unknown')
-      ? view.normalized_markdown
-      : task.value?.description || '';
+  const format = view?.content_format ?? task.value?.content_format ?? 'unknown';
+  let source: string;
+  if (needsDerivedContent(format)) {
+    if (!view || view.task_id !== targetId || typeof view.normalized_markdown !== 'string') {
+      uiStore.showMessage('正文加载失败，暂时无法编辑，请重试', 'error');
+      mode.value = 'read';
+      return;
+    }
+    source = view.normalized_markdown;
+  } else {
+    source = task.value?.description || '';
+  }
   descBuffer.value = source;
   vditorInstance = new Vditor(vditorContainer.value, {
     mode: 'ir',
@@ -730,8 +768,9 @@ onBeforeUnmount(() => {
                 <button
                   v-if="mode === 'read'"
                   @click="enterEdit"
-                  class="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-slate-600 bg-slate-50 hover:bg-slate-100 border border-slate-200"
-                  title="编辑正文（HTML 源会先转为 Markdown）"
+                  :disabled="contentLoading"
+                  class="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-slate-600 bg-slate-50 hover:bg-slate-100 border border-slate-200 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-slate-50"
+                  :title="contentLoading ? '正文加载中…' : '编辑正文（HTML 源会先转为 Markdown）'"
                 >
                   <Pencil class="w-3 h-3" />
                   <span>编辑</span>
@@ -760,7 +799,7 @@ onBeforeUnmount(() => {
                   v-if="contentView?.remote_desc_conflict && !conflictDismissed"
                   class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-700"
                 >
-                  <div class="font-medium">远端正文有更新，但本地也已编辑，未自动覆盖。</div>
+                  <div class="font-medium">远端正文有更新，但本地也已编辑，本地内容已保留、未被覆盖。</div>
                   <div class="mt-1.5 flex flex-wrap items-center gap-2">
                     <button
                       @click="adoptRemote"
@@ -773,7 +812,8 @@ onBeforeUnmount(() => {
                     <button
                       @click="conflictDismissed = true"
                       class="px-2 py-1 rounded-md text-[11px] text-slate-500 hover:bg-amber-100"
-                    >保留本地</button>
+                      title="仅收起本次提示；冲突状态保留，下次打开仍可查看远端原文或采用"
+                    >暂不处理</button>
                   </div>
                 </div>
 
