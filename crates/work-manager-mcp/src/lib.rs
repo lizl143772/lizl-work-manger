@@ -308,3 +308,39 @@ fn find_crlf(bytes: &[u8]) -> Option<usize> {
 fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_bridge_config_from_file() {
+        let dir = std::env::temp_dir().join(format!("wm-bridge-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mcp.json");
+        std::fs::write(
+            &file,
+            serde_json::json!({
+                "url": "http://127.0.0.1:47831/mcp",
+                "token": "file-token",
+                "enabled": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 测试进程内没有其他用例依赖这些变量；显式清理 URL/TOKEN，验证走文件分支。
+        std::env::set_var("WM_MCP_CONFIG", &file);
+        std::env::remove_var("WM_MCP_URL");
+        std::env::remove_var("WM_MCP_TOKEN");
+        let cfg = load_config().expect("文件配置应可读取");
+        assert_eq!(cfg.url, "http://127.0.0.1:47831/mcp");
+        assert_eq!(cfg.token, "file-token");
+        assert!(cfg.enabled);
+        assert_eq!(cfg.mcp_endpoint(), "http://127.0.0.1:47831/mcp");
+
+        std::env::remove_var("WM_MCP_CONFIG");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
