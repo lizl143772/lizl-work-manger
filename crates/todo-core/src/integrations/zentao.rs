@@ -19,7 +19,10 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::integrations::{AdapterError, ZenTaoAdapter};
+use crate::integrations::{
+    AdapterError, FetchedRemoteFile, RemoteFileMetadata, RemoteFilePrincipal, RemoteFileProbe,
+    ZenTaoAdapter,
+};
 use crate::models::integration::{
     CliProbe, CreateRemoteTaskPayload, ExecutionInfo, OptionItem, RemoteTaskData, RemoteTaskPage,
     SiteConfig, SyncScope, ZenTaoContext,
@@ -581,12 +584,95 @@ impl ZenTaoAdapter for CliZenTaoAdapter {
         file_id: &str,
         max_bytes: u64,
         timeout: Duration,
-    ) -> Result<crate::integrations::FetchedRemoteFile, AdapterError> {
-        let cli = self.cli()?;
-        let sdk_entry = resolve_sdk_entry(&cli);
+        profile_key: Option<&str>,
+    ) -> Result<FetchedRemoteFile, AdapterError> {
         let out_path =
             std::env::temp_dir().join(format!("wm-remote-file-{}.bin", uuid::Uuid::new_v4()));
-        let out_path_text = out_path.to_string_lossy().to_string();
+        let value = match self.run_file_helper(
+            site,
+            file_id,
+            "download",
+            max_bytes,
+            timeout,
+            profile_key,
+            Some(&out_path),
+        ) {
+            Ok(value) => value,
+            Err(err) => {
+                remove_helper_output(&out_path);
+                return Err(err);
+            }
+        };
+        let bytes = match std::fs::read(&out_path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                remove_helper_output(&out_path);
+                return Err(AdapterError::new(
+                    "REMOTE_UNAVAILABLE",
+                    format!("无法读取附件临时文件：{e}"),
+                ));
+            }
+        };
+        remove_helper_output(&out_path);
+        if bytes.len() as u64 > max_bytes {
+            return Err(AdapterError::non_retryable(
+                "TOO_LARGE",
+                format!("远端附件超过本次上限 {} 字节", max_bytes),
+            ));
+        }
+        // 同一请求的下载主体必须与元数据校验阶段一致，不能中途换默认账号。
+        if let Some(expected) = profile_key.map(str::trim).filter(|v| !v.is_empty()) {
+            let principal = parse_helper_principal(&value)?;
+            if principal.key != expected {
+                return Err(AdapterError::non_retryable(
+                    "AUTH_REQUIRED",
+                    "下载主体与元数据校验主体不一致，拒绝使用",
+                ));
+            }
+        }
+        let content_type = value
+            .get("contentType")
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string())
+            .filter(|v| !v.trim().is_empty());
+        Ok(FetchedRemoteFile {
+            status: 200,
+            content_type,
+            bytes,
+        })
+    }
+
+    /// 回源校验文件元数据并解析当前登录主体（每次交付缓存前都必须调用）。
+    fn fetch_file_metadata(
+        &self,
+        site: &SiteConfig,
+        file_id: &str,
+        timeout: Duration,
+    ) -> Result<RemoteFileProbe, AdapterError> {
+        let value = self.run_file_helper(site, file_id, "metadata", 0, timeout, None, None)?;
+        let principal = parse_helper_principal(&value)?;
+        let metadata = parse_helper_metadata(&value, file_id)?;
+        Ok(RemoteFileProbe {
+            metadata,
+            principal,
+        })
+    }
+}
+
+impl CliZenTaoAdapter {
+    #[allow(clippy::too_many_arguments)]
+    fn run_file_helper(
+        &self,
+        site: &SiteConfig,
+        file_id: &str,
+        mode: &str,
+        max_bytes: u64,
+        timeout: Duration,
+        profile_key: Option<&str>,
+        out_path: Option<&Path>,
+    ) -> Result<Value, AdapterError> {
+        let cli = self.cli()?;
+        let sdk_entry = resolve_sdk_entry(&cli);
 
         let mut cmd = Command::new(&cli.program);
         cmd.arg("--input-type=module");
@@ -594,13 +680,27 @@ impl ZenTaoAdapter for CliZenTaoAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         cmd.env("NO_COLOR", "1")
+            .env("WM_FILE_MODE", mode)
             .env("WM_FILE_SITE_URL", site.base_url.trim())
             .env("WM_FILE_FILE_ID", file_id)
-            .env("WM_FILE_MAX_BYTES", max_bytes.to_string())
             .env("WM_FILE_TIMEOUT_MS", timeout.as_millis().to_string())
-            .env("WM_FILE_OUT", &out_path_text)
             .env("WM_FILE_ACCOUNT", site.account.as_deref().unwrap_or(""));
-        if let Some(profile) = site.profile_ref.as_deref().filter(|v| !v.trim().is_empty()) {
+        if mode == "download" {
+            cmd.env("WM_FILE_MAX_BYTES", max_bytes.to_string());
+            if let Some(path) = out_path {
+                cmd.env("WM_FILE_OUT", path.to_string_lossy().to_string());
+            }
+        }
+        let explicit = profile_key
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                site.profile_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+            });
+        if let Some(profile) = explicit {
             cmd.env("WM_FILE_PROFILE", profile);
         }
         if let Some(sdk) = sdk_entry {
@@ -619,16 +719,16 @@ impl ZenTaoAdapter for CliZenTaoAdapter {
             let _ = stdin.write_all(helper.as_bytes());
         }
 
-        let mut stdout = child.stdout.take().expect("stdout piped");
-        let mut stderr = child.stderr.take().expect("stderr piped");
+        let stdout = child.stdout.take().expect("stdout piped");
+        let stderr = child.stderr.take().expect("stderr piped");
         let out_handle = std::thread::spawn(move || {
             let mut s = String::new();
-            let _ = stdout.read_to_string(&mut s);
+            let _ = stdout.take(HELPER_STDOUT_LIMIT).read_to_string(&mut s);
             s
         });
         let err_handle = std::thread::spawn(move || {
             let mut s = String::new();
-            let _ = stderr.read_to_string(&mut s);
+            let _ = stderr.take(HELPER_STDERR_LIMIT).read_to_string(&mut s);
             s
         });
 
@@ -658,10 +758,8 @@ impl ZenTaoAdapter for CliZenTaoAdapter {
         };
         let out = out_handle.join().unwrap_or_default();
         let err = err_handle.join().unwrap_or_default();
-        let _ = std::fs::remove_file(format!("{}.part", out_path_text));
 
         if timed_out {
-            let _ = std::fs::remove_file(&out_path);
             return Err(AdapterError::new(
                 "REMOTE_UNAVAILABLE",
                 format!("读取远端附件超过 {} ms", timeout.as_millis()),
@@ -686,13 +784,10 @@ impl ZenTaoAdapter for CliZenTaoAdapter {
                     .get("message")
                     .and_then(|v| v.as_str())
                     .unwrap_or("读取远端附件失败");
-                let _ = std::fs::remove_file(&out_path);
                 return Err(map_file_helper_error(code, message));
             }
         }
-
         if !status.success() {
-            let _ = std::fs::remove_file(&out_path);
             let msg = sanitize(&err, 300);
             return Err(AdapterError::new(
                 "REMOTE_UNAVAILABLE",
@@ -703,29 +798,64 @@ impl ZenTaoAdapter for CliZenTaoAdapter {
                 },
             ));
         }
-
-        let bytes = std::fs::read(&out_path).map_err(|e| {
-            AdapterError::new("REMOTE_UNAVAILABLE", format!("无法读取附件临时文件：{e}"))
-        })?;
-        let _ = std::fs::remove_file(&out_path);
-        if bytes.len() as u64 > max_bytes {
-            return Err(AdapterError::non_retryable(
-                "TOO_LARGE",
-                format!("远端附件超过本次上限 {} 字节", max_bytes),
-            ));
-        }
-        let content_type = parsed
-            .as_ref()
-            .and_then(|v| v.get("contentType"))
-            .and_then(|v| v.as_str())
-            .map(|v| v.to_string())
-            .filter(|v| !v.trim().is_empty());
-        Ok(crate::integrations::FetchedRemoteFile {
-            status: 200,
-            content_type,
-            bytes,
-        })
+        parsed.ok_or_else(|| AdapterError::new("REMOTE_UNAVAILABLE", "附件读取进程输出无效"))
     }
+}
+
+const HELPER_STDOUT_LIMIT: u64 = 8 * 1024 * 1024; // 覆盖 5 MiB 图片 base64 + JSON 开销
+const HELPER_STDERR_LIMIT: u64 = 256 * 1024;
+
+fn remove_helper_output(out_path: &Path) {
+    let _ = std::fs::remove_file(out_path);
+    let _ = std::fs::remove_file(format!("{}.part", out_path.to_string_lossy()));
+}
+
+fn parse_helper_principal(value: &Value) -> Result<RemoteFilePrincipal, AdapterError> {
+    let principal = value
+        .get("principal")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| AdapterError::new("REMOTE_UNAVAILABLE", "助手未返回登录主体"))?;
+    let get = |key: &str| -> Option<String> {
+        principal
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    Ok(RemoteFilePrincipal {
+        account: get("account")
+            .ok_or_else(|| AdapterError::new("REMOTE_UNAVAILABLE", "登录主体缺少 account"))?,
+        server: get("server")
+            .ok_or_else(|| AdapterError::new("REMOTE_UNAVAILABLE", "登录主体缺少 server"))?,
+        key: get("key").ok_or_else(|| {
+            AdapterError::new("REMOTE_UNAVAILABLE", "登录主体缺少完整 profile key")
+        })?,
+    })
+}
+
+fn parse_helper_metadata(
+    value: &Value,
+    requested_file_id: &str,
+) -> Result<RemoteFileMetadata, AdapterError> {
+    let metadata = value
+        .get("metadata")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| AdapterError::new("REMOTE_UNAVAILABLE", "助手未返回文件元数据"))?;
+    let opt = |key: &str| -> Option<String> {
+        metadata
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let file_id = opt("fileId").unwrap_or_else(|| requested_file_id.to_string());
+    Ok(RemoteFileMetadata {
+        file_id,
+        filename: opt("filename"),
+        extension: opt("extension"),
+        object_type: opt("objectType"),
+        object_id: opt("objectID"),
+    })
 }
 
 fn map_file_helper_error(code: &str, message: &str) -> AdapterError {

@@ -267,8 +267,9 @@ function base64ToBlobUrl(base64: string, mime: string): string {
 function attachmentErrorMessage(e: any): string {
   const code = String(e?.code ?? e?.message ?? '');
   if (code.includes('AUTH_REQUIRED')) {
-    return '禅道登录态无效或未登录：请先运行 zentao login 登录该站点后重试';
+    return '禅道登录态无效或未登录：请运行 zentao auth login --server <站点地址> 登录该站点（默认不切换当前账号；确需切换时再显式加 --select）后重试';
   }
+  if (code.includes('SITE_CHANGED')) return '站点配置已停用/改址/换账号，请刷新任务后重试';
   if (code.includes('FORBIDDEN')) return '当前账号无权读取该附件';
   if (code.includes('NOT_FOUND')) return '远端附件不存在（可能已被删除）';
   if (code.includes('TOO_LARGE')) return '图片超过大小上限，已拒绝加载';

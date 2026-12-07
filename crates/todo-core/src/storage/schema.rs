@@ -558,5 +558,22 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    if version < 16 {
+        // item114 r2 F3：缓存绑定实际使用的登录主体。
+        // - `principal_key` 是 SDK profile 的 `account@normalizedServer`（不含 token）；
+        // - `principal_account` 仅用于排障/展示；
+        // - 旧 v15 记录为 NULL，读取时按 stale 处理并回源重新绑定，绝不无校验复用。
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "
+            ALTER TABLE remote_file_cache ADD COLUMN principal_key TEXT;
+            ALTER TABLE remote_file_cache ADD COLUMN principal_account TEXT;
+
+            INSERT INTO schema_migrations (version) VALUES (16);
+            ",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

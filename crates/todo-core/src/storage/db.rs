@@ -638,22 +638,24 @@ impl Database {
 
         let mut site_id = None;
         let mut site_base_url = None;
+        let mut remote_id = None;
         let mut remote_files = Vec::new();
-        let link: Option<(String, String)> = self
+        let link: Option<(String, String, String)> = self
             .conn
             .query_row(
-                "SELECT site_id, id FROM remote_links
+                "SELECT site_id, id, remote_id FROM remote_links
                  WHERE local_task_id = ?1 AND availability != 'ignored'
                  ORDER BY updated_at DESC LIMIT 1",
                 params![task_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        if let Some((sid, link_id)) = link {
+        if let Some((sid, link_id, rid)) = link {
             if let Ok(site) = self.get_site(&sid) {
                 site_base_url = Some(site.base_url.clone());
             }
             site_id = Some(sid);
+            remote_id = Some(rid);
             let base_json: Option<String> = self
                 .conn
                 .query_row(
@@ -687,6 +689,7 @@ impl Database {
             attachments_json,
             site_id,
             site_base_url,
+            remote_id,
             remote_files,
             cached_files,
         })
@@ -2497,8 +2500,8 @@ mod tests {
 
         assert_eq!(
             db.schema_version().expect("schema version"),
-            15,
-            "schema 版本应升到 15（v13 来源 origin，v14 统一内容模型，v15 远端图片缓存）"
+            16,
+            "schema 版本应升到 16（v13 来源 origin，v14 统一内容模型，v15 远端图片缓存，v16 缓存主体绑定）"
         );
 
         let columns: i64 = db
@@ -3018,6 +3021,8 @@ mod tests {
              ALTER TABLE tasks DROP COLUMN content_hash;
              ALTER TABLE tasks DROP COLUMN last_synced_desc_hash;
              ALTER TABLE tasks DROP COLUMN remote_desc_conflict;
+             ALTER TABLE remote_file_cache DROP COLUMN principal_key;
+             ALTER TABLE remote_file_cache DROP COLUMN principal_account;
              DELETE FROM schema_migrations WHERE version >= 14;",
         )
         .unwrap();
@@ -3127,7 +3132,7 @@ mod tests {
 
         // 真实重跑 v14 迁移 + Rust 回填。
         let db = Database::new(&path).expect("reopen v13 -> v14");
-        assert_eq!(db.schema_version().unwrap(), 15);
+        assert_eq!(db.schema_version().unwrap(), 16);
         assert_legacy_content_backfill(&db, &equal, &edited, &local);
 
         drop(db);
@@ -3142,9 +3147,69 @@ mod tests {
         downgrade_below_v14(&path, true);
 
         let db = Database::new(&path).expect("reopen v12 -> v14");
-        assert_eq!(db.schema_version().unwrap(), 15, "v13/v14/v15 应一次补齐");
+        assert_eq!(
+            db.schema_version().unwrap(),
+            16,
+            "v13/v14/v15/v16 应一次补齐"
+        );
         assert_legacy_content_backfill(&db, &equal, &edited, &local);
 
+        drop(db);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn migrates_v15_to_v16_adds_principal_binding_without_losing_cache_rows() {
+        let (db, path) = temp_db("v16_from_v15");
+        let site = origin_site(&db);
+        db.upsert_remote_file_cache(&crate::models::integration::RemoteFileCacheRecord {
+            site_id: site.id.clone(),
+            file_id: "91".into(),
+            local_task_id: Some("task-1".into()),
+            object_type: Some("task".into()),
+            object_id: Some("700".into()),
+            mime: "image/png".into(),
+            size_bytes: 12,
+            sha256: "abc".into(),
+            cache_key: "91-0123456789abcdef.png".into(),
+            source: "zentao".into(),
+            read_state: "cached".into(),
+            site_origin: "http://z.local:80".into(),
+            principal_key: None,
+            principal_account: None,
+            fetched_at: "2026-01-01T00:00:00+00:00".into(),
+            expires_at: None,
+            last_verified_at: None,
+        })
+        .unwrap();
+        drop(db);
+
+        // 模拟 v15：删掉 v16 两列与迁移记录，但保留缓存行。
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE remote_file_cache DROP COLUMN principal_key;
+             ALTER TABLE remote_file_cache DROP COLUMN principal_account;
+             DELETE FROM schema_migrations WHERE version = 16;",
+        )
+        .unwrap();
+        let _: (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        drop(conn);
+
+        let db = Database::new(&path).expect("reopen v15 -> v16");
+        assert_eq!(db.schema_version().unwrap(), 16);
+        let record = db
+            .get_remote_file_cache(&site.id, "91")
+            .unwrap()
+            .expect("v15 缓存行应保留");
+        assert_eq!(record.sha256, "abc");
+        assert!(
+            record.principal_key.is_none(),
+            "旧 v15 记录主体为空，读取时按 stale 回到源校验"
+        );
         drop(db);
         cleanup(&path);
     }

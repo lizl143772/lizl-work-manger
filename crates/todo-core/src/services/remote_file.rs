@@ -8,6 +8,7 @@
 //! - 缓存按数据空间与站点隔离，文件名不透明、原子写入，失败不留半文件；
 //! - 网络调用绝不持有数据库锁；提交缓存前复核 generation，切库后在途结果不写新库。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,10 +16,12 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::integrations::AdapterError;
-use crate::models::integration::RemoteFileCacheRecord;
+use crate::error::TodoError;
+use crate::integrations::{AdapterError, RemoteFileMetadata};
+use crate::models::integration::{RemoteFileCacheRecord, SiteConfig};
 use crate::services::content;
 use crate::services::{ServiceError, ServiceResult, WorkManagerService};
+use crate::storage::db::Database;
 
 /// 单次按需读取默认上限 2 MiB，硬上限 5 MiB（与既有 MCP 本地图片口径一致）。
 pub const DEFAULT_MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -44,6 +47,8 @@ pub struct FetchedAttachment {
     pub from_cache: bool,
     /// `cached`（命中本地缓存）或 `downloaded`（本次拉取）。
     pub read_state: String,
+    /// 本次交付实际使用的登录主体 key（`account@normalizedServer`，不含 token）。
+    pub principal_key: String,
     pub data: Vec<u8>,
 }
 
@@ -81,6 +86,9 @@ impl FetchedAttachment {
 
 impl WorkManagerService {
     /// 按需读取某个任务里的禅道站内图片。
+    ///
+    /// 每次交付（包括缓存命中）都先用当前登录主体回源校验文件元数据与任务归属；
+    /// 401/403/404 会使相关缓存失效，网络失败不交付旧字节。默认 fail-closed。
     pub fn fetch_task_attachment(
         &self,
         task_id: &str,
@@ -92,6 +100,7 @@ impl WorkManagerService {
             .clamp(1, HARD_MAX_BYTES);
 
         let (space_before, generation_before) = self.space_identity();
+        let site_revision_before = self.site_revision();
 
         // 1) 只允许任务内容视图里真实存在的站内附件。
         let source = self.with_db(|db| db.load_content_source(task_id))?;
@@ -121,6 +130,16 @@ impl WorkManagerService {
         if file_id.is_empty() || !file_id.chars().all(|c| c.is_ascii_digit()) {
             return Err(ServiceError::validation("fileID 非法"));
         }
+        // 与附件 site_id 来自同一条 remote_link 的远端任务 ID，避免多站点链接错配。
+        let remote_id = source
+            .remote_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_string())
+            .ok_or_else(|| {
+                ServiceError::forbidden("该任务缺少可核验的远端任务 ID，不能读取站内图片")
+            })?;
 
         // 2) 站点必须存在且启用；origin 与缓存记录必须严格一致。
         let site = self.with_db(|db| db.get_site(&site_id))?;
@@ -129,52 +148,114 @@ impl WorkManagerService {
         }
         let origin = content::site_origin(&site.base_url)
             .ok_or_else(|| ServiceError::validation("站点 base_url 非法（只支持 http/https）"))?;
+        let expected_site = site.clone();
 
-        // 3) 命中缓存：重新校验可见性、origin、有效期、大小与指纹。
+        // 3) 每次交付前按当前登录主体回源校验元数据（默认 fail-closed）。
+        let timeout = Duration::from_millis(FETCH_TIMEOUT_MS);
+        let probe = match self.adapter().fetch_file_metadata(&site, &file_id, timeout) {
+            Ok(probe) => probe,
+            Err(err) => {
+                let mapped = map_adapter_error(err);
+                if metadata_error_invalidates_cache(&mapped.code) {
+                    self.invalidate_cache_for_request(
+                        &site_id,
+                        &file_id,
+                        &space_before,
+                        generation_before,
+                        site_revision_before,
+                    )?;
+                } else {
+                    self.ensure_identity_and_revision(
+                        &space_before,
+                        generation_before,
+                        site_revision_before,
+                    )?;
+                }
+                return Err(mapped);
+            }
+        };
+        // 元数据 200 不代表归属正确：必须能证明属于当前远端任务。
+        if let Err(err) = validate_attachment_relation(&probe.metadata, &remote_id, &file_id) {
+            return Err(err);
+        }
+        // 回源期间站点/空间变化：不要交付旧身份结果。
+        self.verify_site_and_identity(
+            &site_id,
+            &expected_site,
+            &space_before,
+            generation_before,
+            site_revision_before,
+        )?;
+        let principal = probe.principal;
+
+        // 4) 缓存命中：主体、归属、origin、有效期、大小与文件指纹全部一致才复用；
+        //    读取在锁内完成，返回前再做一次站点/空间校验。
         let previous_record = self.with_db(|db| db.get_remote_file_cache(&site_id, &file_id))?;
         if let Some(record) = &previous_record {
-            if record.site_origin == origin && !is_record_expired(&record) {
-                let path = cache_dir(&self.remote_file_cache_root(), &space_before, &site_id)
-                    .join(&record.cache_key);
-                if let Ok(bytes) = std::fs::read(&path) {
-                    if bytes.len() as u64 <= limit
-                        && bytes.len() as u64 == record.size_bytes
-                        && sha256_hex(&bytes) == record.sha256
-                        && classify_image(&bytes).is_some()
-                    {
-                        self.ensure_identity(&space_before, generation_before)?;
-                        return Ok(FetchedAttachment {
-                            task_id: task_id.to_string(),
-                            attachment_id: attachment_id.to_string(),
-                            site_id,
-                            file_id,
-                            mime: record.mime.clone(),
-                            size_bytes: record.size_bytes,
-                            sha256: record.sha256.clone(),
-                            from_cache: true,
-                            read_state: "cached".into(),
-                            data: bytes,
-                        });
-                    }
+            let principal_same = record.principal_key.as_deref() == Some(principal.key.as_str());
+            let object_same = record.object_type.as_deref()
+                == probe.metadata.object_type.as_deref()
+                && record.object_id.as_deref() == probe.metadata.object_id.as_deref();
+            let cache_candidate = record.site_origin == origin
+                && !is_record_expired(record)
+                && principal_same
+                && object_same
+                && record.size_bytes <= limit;
+            if cache_candidate {
+                if let Some(bytes) = self.read_cached_checked(
+                    record,
+                    &expected_site,
+                    &space_before,
+                    generation_before,
+                    site_revision_before,
+                    limit,
+                )? {
+                    return Ok(FetchedAttachment {
+                        task_id: task_id.to_string(),
+                        attachment_id: attachment_id.to_string(),
+                        site_id,
+                        file_id,
+                        mime: record.mime.clone(),
+                        size_bytes: record.size_bytes,
+                        sha256: record.sha256.clone(),
+                        from_cache: true,
+                        read_state: "cached".into(),
+                        principal_key: principal.key,
+                        data: bytes,
+                    });
                 }
+            } else if !principal_same {
+                // 登录主体已变化：旧主体的缓存不得继续服务；按新授权重新拉取。
+                self.invalidate_cache_entry_in_space(&site_id, &file_id, &space_before)?;
             }
         }
 
-        // 4) 网络读取：不持有数据库锁；同一进程内串行，限制并发峰值。
-        let _fetch_guard = self
+        // 5) 下载：显式使用与元数据校验相同的 profile key，避免中途换默认账号。
+        let fetch_guard = self
             .remote_file_fetch_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let fetched = self
-            .adapter()
-            .fetch_file(
-                &site,
-                &file_id,
-                limit,
-                Duration::from_millis(FETCH_TIMEOUT_MS),
-            )
-            .map_err(map_adapter_error)?;
-
+        let fetched =
+            match self
+                .adapter()
+                .fetch_file(&site, &file_id, limit, timeout, Some(&principal.key))
+            {
+                Ok(fetched) => fetched,
+                Err(err) => {
+                    let mapped = map_adapter_error(err);
+                    if metadata_error_invalidates_cache(&mapped.code) {
+                        let _ = self.invalidate_cache_for_request(
+                            &site_id,
+                            &file_id,
+                            &space_before,
+                            generation_before,
+                            site_revision_before,
+                        );
+                    }
+                    return Err(mapped);
+                }
+            };
+        drop(fetch_guard);
         let (mime, ext) = validate_response(
             fetched.status,
             fetched.content_type.as_deref(),
@@ -183,46 +264,39 @@ impl WorkManagerService {
         )?;
         let sha256 = sha256_hex(&fetched.bytes);
 
-        // 5) 写缓存前复核数据空间与 generation：切库后在途结果不写新库。
-        self.ensure_identity(&space_before, generation_before)?;
-
-        let cache_key = format!("{}-{}.{}", file_id, &sha256[..16.min(sha256.len())], ext);
-        let dir = cache_dir(&self.remote_file_cache_root(), &space_before, &site_id);
-        std::fs::create_dir_all(&dir).map_err(storage_error)?;
-        let final_path = dir.join(&cache_key);
-        let temp_path = dir.join(format!(".{}.part-{}", cache_key, uuid::Uuid::new_v4()));
-        if let Err(e) = write_atomic(&temp_path, &final_path, &fetched.bytes) {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(storage_error(e));
-        }
-
+        // 6) 写缓存与交付：与 site revision / generation / 站点指纹在同一把锁内复核。
         let now = Utc::now();
+        let cache_key = format!("{}-{}.{}", file_id, &sha256[..16.min(sha256.len())], ext);
         let record = RemoteFileCacheRecord {
             site_id: site_id.clone(),
             file_id: file_id.clone(),
             local_task_id: Some(task_id.to_string()),
-            object_type: None,
-            object_id: None,
+            object_type: probe.metadata.object_type.clone(),
+            object_id: probe.metadata.object_id.clone(),
             mime: mime.to_string(),
             size_bytes: fetched.bytes.len() as u64,
             sha256: sha256.clone(),
-            cache_key: cache_key.clone(),
+            cache_key,
             source: "zentao".into(),
             read_state: "cached".into(),
             site_origin: origin,
+            principal_key: Some(principal.key.clone()),
+            principal_account: Some(principal.account.clone()),
             fetched_at: now.to_rfc3339(),
             expires_at: Some((now + chrono::Duration::seconds(CACHE_TTL_SECS)).to_rfc3339()),
             last_verified_at: Some(now.to_rfc3339()),
         };
-        self.with_db(|db| db.upsert_remote_file_cache(&record))?;
-        // 内容变化时清理被替换的旧文件，避免缓存目录留下无人引用的孤儿文件。
-        if let Some(previous) = previous_record {
-            if previous.cache_key != cache_key {
-                let old = cache_dir(&self.remote_file_cache_root(), &space_before, &site_id)
-                    .join(&previous.cache_key);
-                let _ = std::fs::remove_file(old);
-            }
-        }
+        // 返回值为 false 表示缓存写失败（不影响本次交付）；站点/空间变化则返回错误。
+        let _ = self.persist_cache_checked(
+            &site_id,
+            &expected_site,
+            &space_before,
+            generation_before,
+            site_revision_before,
+            &record,
+            &fetched.bytes,
+            previous_record.as_ref(),
+        )?;
         self.cleanup_remote_file_cache_best_effort();
 
         Ok(FetchedAttachment {
@@ -235,6 +309,7 @@ impl WorkManagerService {
             sha256,
             from_cache: false,
             read_state: "downloaded".into(),
+            principal_key: principal.key,
             data: fetched.bytes,
         })
     }
@@ -253,10 +328,19 @@ impl WorkManagerService {
     }
 
     /// 清理当前数据空间的过期/超限缓存（只删缓存，不影响任务数据）。
+    ///
+    /// 在同一把数据空间锁内读取记录、删除文件并扫描孤儿文件，避免与在途
+    /// 缓存写入互相踩踏。目录扫描只处理本空间下的一级站点目录、只删除普通文件
+    /// （跳过符号链接）且只匹配应用自己的缓存文件名。
     pub fn cleanup_remote_file_cache(&self) -> ServiceResult<()> {
-        let (space_id, _) = self.space_identity();
+        let guard = self.state.lock().unwrap();
+        let space_id = guard.space_id.clone();
         let root = self.remote_file_cache_root();
-        let records = self.with_db(|db| db.list_remote_file_cache())?;
+        let records = guard.db.list_remote_file_cache()?;
+        let mut referenced: HashSet<PathBuf> = HashSet::new();
+        for record in &records {
+            referenced.insert(cache_dir(&root, &space_id, &record.site_id).join(&record.cache_key));
+        }
         let mut total: u64 = 0;
         let mut kept = 0usize;
         let mut to_delete: Vec<RemoteFileCacheRecord> = Vec::new();
@@ -273,12 +357,15 @@ impl WorkManagerService {
                 kept += 1;
             }
         }
-        for record in to_delete {
-            let dir = cache_dir(&root, &space_id, &record.site_id);
-            let _ = std::fs::remove_file(dir.join(&record.cache_key));
-            let _ =
-                self.with_db(|db| db.delete_remote_file_cache(&record.site_id, &record.file_id));
+        for record in &to_delete {
+            let path = cache_dir(&root, &space_id, &record.site_id).join(&record.cache_key);
+            referenced.remove(&path);
+            let _ = std::fs::remove_file(&path);
+            let _ = guard
+                .db
+                .delete_remote_file_cache(&record.site_id, &record.file_id);
         }
+        scan_orphans(&root, &space_id, &referenced);
         Ok(())
     }
 
@@ -295,6 +382,275 @@ impl WorkManagerService {
         }
         Ok(())
     }
+
+    fn ensure_identity_and_revision(
+        &self,
+        space_id: &str,
+        generation: u64,
+        site_revision: u64,
+    ) -> ServiceResult<()> {
+        self.ensure_identity(space_id, generation)?;
+        if self.site_revision() != site_revision {
+            return Err(site_changed_error());
+        }
+        Ok(())
+    }
+
+    /// 元数据业务失败时使相关缓存失效；若这期间切库/站点变化，返回变化错误。
+    fn invalidate_cache_for_request(
+        &self,
+        site_id: &str,
+        file_id: &str,
+        space_id: &str,
+        generation: u64,
+        site_revision: u64,
+    ) -> ServiceResult<()> {
+        self.ensure_identity_and_revision(space_id, generation, site_revision)?;
+        self.invalidate_cache_entry_in_space(site_id, file_id, space_id)
+    }
+
+    fn invalidate_cache_entry_in_space(
+        &self,
+        site_id: &str,
+        file_id: &str,
+        space_id: &str,
+    ) -> ServiceResult<()> {
+        let record = self.with_db(|db| db.get_remote_file_cache(site_id, file_id))?;
+        if let Some(record) = record {
+            let path = cache_dir(&self.remote_file_cache_root(), space_id, site_id)
+                .join(&record.cache_key);
+            let _ = std::fs::remove_file(path);
+            self.with_db(|db| db.delete_remote_file_cache(site_id, file_id))?;
+        }
+        Ok(())
+    }
+
+    /// 复核 generation、站点版本与站点关键字段；不满足即拒绝交付。
+    fn verify_site_and_identity(
+        &self,
+        site_id: &str,
+        expected: &SiteConfig,
+        space_id: &str,
+        generation: u64,
+        site_revision: u64,
+    ) -> ServiceResult<()> {
+        let guard = self.state.lock().unwrap();
+        if guard.space_id != space_id || guard.generation != generation {
+            return Err(ServiceError::data_space_changed(
+                "数据空间已切换，本次远端图片读取已取消",
+            ));
+        }
+        if self.site_revision() != site_revision {
+            return Err(site_changed_error());
+        }
+        check_site_locked(&guard.db, site_id, expected)
+    }
+
+    /// 在锁内复核站点/空间并读取缓存；任何不一致都返回 None 走重新下载。
+    fn read_cached_checked(
+        &self,
+        record: &RemoteFileCacheRecord,
+        expected: &SiteConfig,
+        space_id: &str,
+        generation: u64,
+        site_revision: u64,
+        limit: u64,
+    ) -> ServiceResult<Option<Vec<u8>>> {
+        let guard = self.state.lock().unwrap();
+        if guard.space_id != space_id || guard.generation != generation {
+            return Err(ServiceError::data_space_changed(
+                "数据空间已切换，本次远端图片读取已取消",
+            ));
+        }
+        if self.site_revision() != site_revision {
+            return Err(site_changed_error());
+        }
+        check_site_locked(&guard.db, &record.site_id, expected)?;
+        let path = cache_dir(&self.remote_file_cache_root(), space_id, &record.site_id)
+            .join(&record.cache_key);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok(None),
+        };
+        if bytes.len() as u64 > limit || bytes.len() as u64 != record.size_bytes {
+            return Ok(None);
+        }
+        if sha256_hex(&bytes) != record.sha256 {
+            return Ok(None);
+        }
+        match classify_image(&bytes) {
+            Some((mime, _)) if mime == record.mime => Ok(Some(bytes)),
+            _ => Ok(None),
+        }
+    }
+
+    /// 在锁内复核 generation/site revision/站点指纹后写文件并 upsert 记录。
+    /// 返回 false 表示本地存储失败（本次仍可交付），站点/空间变化则返回错误。
+    #[allow(clippy::too_many_arguments)]
+    fn persist_cache_checked(
+        &self,
+        site_id: &str,
+        expected: &SiteConfig,
+        space_id: &str,
+        generation: u64,
+        site_revision: u64,
+        record: &RemoteFileCacheRecord,
+        bytes: &[u8],
+        previous: Option<&RemoteFileCacheRecord>,
+    ) -> ServiceResult<bool> {
+        let guard = self.state.lock().unwrap();
+        if guard.space_id != space_id || guard.generation != generation {
+            return Err(ServiceError::data_space_changed(
+                "数据空间已切换，本次远端图片读取结果不会写入新库",
+            ));
+        }
+        if self.site_revision() != site_revision {
+            return Err(site_changed_error());
+        }
+        check_site_locked(&guard.db, site_id, expected)?;
+
+        let dir = cache_dir(&self.remote_file_cache_root(), space_id, site_id);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return Ok(false);
+        }
+        let final_path = dir.join(&record.cache_key);
+        let temp_path = dir.join(format!(
+            ".{}.part-{}",
+            record.cache_key,
+            uuid::Uuid::new_v4()
+        ));
+        if write_atomic(&temp_path, &final_path, bytes).is_err() {
+            let _ = std::fs::remove_file(&temp_path);
+            return Ok(false);
+        }
+        if guard.db.upsert_remote_file_cache(record).is_err() {
+            let _ = std::fs::remove_file(&final_path);
+            return Ok(false);
+        }
+        if let Some(previous) = previous {
+            if previous.cache_key != record.cache_key {
+                let _ = std::fs::remove_file(dir.join(&previous.cache_key));
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn metadata_error_invalidates_cache(code: &str) -> bool {
+    matches!(
+        code,
+        "AUTH_REQUIRED" | "FORBIDDEN" | "NOT_FOUND" | "UNSUPPORTED_MEDIA_TYPE" | "VALIDATION_ERROR"
+    )
+}
+
+/// 元数据 200 必须能证明附件属于当前远端任务；无法证明就拒绝，不猜测。
+fn validate_attachment_relation(
+    metadata: &RemoteFileMetadata,
+    remote_id: &str,
+    requested_file_id: &str,
+) -> ServiceResult<()> {
+    if !metadata.file_id.is_empty() && metadata.file_id.trim() != requested_file_id {
+        return Err(ServiceError::not_found("远端返回的文件 ID 与请求不一致"));
+    }
+    let object_type = metadata
+        .object_type
+        .as_deref()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if object_type != "task" {
+        return Err(ServiceError::forbidden(
+            "无法证明该附件属于当前任务（远端 objectType 不是 task）",
+        ));
+    }
+    let object_id = metadata.object_id.as_deref().map(str::trim).unwrap_or("");
+    if object_id.is_empty() {
+        return Err(ServiceError::forbidden(
+            "远端文件元数据缺少 objectID，无法证明任务归属",
+        ));
+    }
+    if object_id != remote_id.trim() {
+        return Err(ServiceError::not_found(format!(
+            "该附件属于远端任务 {}，不是当前任务 {}",
+            object_id,
+            remote_id.trim()
+        )));
+    }
+    Ok(())
+}
+
+fn site_changed_error() -> ServiceError {
+    ServiceError::new(
+        "SITE_CHANGED",
+        "站点配置已停用/删除/改址或换账号，本次远端图片读取已取消",
+    )
+    .retryable(true)
+    .next("retry")
+}
+
+fn check_site_locked(db: &Database, site_id: &str, expected: &SiteConfig) -> ServiceResult<()> {
+    let current = match db.get_site(site_id) {
+        Ok(site) => site,
+        Err(TodoError::NotFound(_)) => return Err(site_changed_error()),
+        Err(err) => return Err(err.into()),
+    };
+    if !current.enabled
+        || current.base_url.trim() != expected.base_url.trim()
+        || current.account != expected.account
+        || current.profile_ref != expected.profile_ref
+    {
+        return Err(site_changed_error());
+    }
+    Ok(())
+}
+
+/// 清理当前空间下无记录引用的缓存文件；只处理普通文件与严格文件名，跳过符号链接。
+fn scan_orphans(root: &Path, space_id: &str, referenced: &HashSet<PathBuf>) {
+    let space_dir = root.join(safe_component(space_id));
+    let Ok(site_entries) = std::fs::read_dir(&space_dir) else {
+        return;
+    };
+    for site_entry in site_entries.flatten() {
+        let site_path = site_entry.path();
+        let Ok(site_meta) = std::fs::symlink_metadata(&site_path) else {
+            continue;
+        };
+        if !site_meta.is_dir() || site_meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(file_entries) = std::fs::read_dir(&site_path) else {
+            continue;
+        };
+        for file_entry in file_entries.flatten() {
+            let path = file_entry.path();
+            let Ok(file_meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !file_meta.is_file() || file_meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = file_entry.file_name();
+            let name = name.to_string_lossy();
+            if is_cache_file_name(&name) && !referenced.contains(&path) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+fn is_cache_file_name(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(ext, "png" | "jpg" | "gif" | "webp" | "bmp") {
+        return false;
+    }
+    let Some((id, hash)) = stem.split_once('-') else {
+        return false;
+    };
+    !id.is_empty()
+        && id.chars().all(|c| c.is_ascii_digit())
+        && hash.len() == 16
+        && hash.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// 校验响应状态、Content-Type、大小与文件魔数；返回 `(mime, ext)`。
@@ -465,10 +821,6 @@ fn write_atomic(temp: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()>
     std::fs::rename(temp, target)
 }
 
-fn storage_error(err: impl std::fmt::Display) -> ServiceError {
-    ServiceError::new("STORAGE_ERROR", format!("缓存写入失败：{err}"))
-}
-
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
@@ -588,6 +940,9 @@ mod tests {
         );
         assert_eq!(content::site_origin("ftp://x"), None);
         assert_eq!(content::site_origin("http://user@host"), None);
+        assert_eq!(content::site_origin("http://host?x=1"), None);
+        assert_eq!(content::site_origin("http://host#frag"), None);
+        assert_eq!(content::site_origin("http://ho st"), None);
         let dir = cache_dir(Path::new("C:/cache"), "space-1", "site-2");
         assert!(dir.ends_with(Path::new("space-1").join("site-2")));
         assert_eq!(safe_component("..\\evil/"), "___evil_");

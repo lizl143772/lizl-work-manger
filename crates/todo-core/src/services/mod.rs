@@ -16,7 +16,7 @@ pub mod sync;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -417,6 +417,9 @@ pub struct WorkManagerService {
     /// 远端图片下载串行锁：限制同一进程同时只有一个网络读取，避免并发峰值。
     /// 只包住网络调用，不持有数据库锁；每次读取仍有独立超时。
     remote_file_fetch_lock: Mutex<()>,
+    /// 站点关键配置（enabled/base_url/account/profile_ref）版本号。每次关键字段
+    /// 变化或站点删除时递增；在途图片读取据此拒绝「旧身份」结果写入/交付。
+    site_revision: AtomicU64,
     /// 可选的跨库身份登记文件，用于检测克隆库（同一 space_id 出现在不同路径）。
     registry_path: Option<PathBuf>,
     clone_warning: Mutex<Option<String>>,
@@ -494,6 +497,7 @@ impl WorkManagerService {
             },
             remote_file_cache_root: Mutex::new(std::env::temp_dir().join("wm-remote-files")),
             remote_file_fetch_lock: Mutex::new(()),
+            site_revision: AtomicU64::new(1),
             registry_path,
             clone_warning: Mutex::new(None),
             #[cfg(test)]
@@ -548,6 +552,11 @@ impl WorkManagerService {
 
     pub(crate) fn remote_file_cache_root(&self) -> PathBuf {
         self.remote_file_cache_root.lock().unwrap().clone()
+    }
+
+    /// 站点关键配置版本号（进程内单调递增）。
+    pub(crate) fn site_revision(&self) -> u64 {
+        self.site_revision.load(Ordering::SeqCst)
     }
 
     // ---------- 数据空间 ----------
@@ -1376,6 +1385,8 @@ impl WorkManagerService {
             || old.profile_ref != site.profile_ref;
         if changed || !site.enabled {
             let _ = self.invalidate_remote_file_cache_for_site(id);
+            // 清理完成后再递增版本：在途请求要么看到旧指纹失败，要么已按新配置校验。
+            self.site_revision.fetch_add(1, Ordering::SeqCst);
         }
         self.notify_changed("site-update");
         Ok(site)
@@ -1385,6 +1396,8 @@ impl WorkManagerService {
         // 先清理缓存文件/元数据，再删除站点（外键会级联，但文件需要显式删除）。
         let _ = self.invalidate_remote_file_cache_for_site(id);
         self.with_db(|db| db.delete_site(id))?;
+        // 站点行已消失后再递增版本；在途请求的站点指纹复核会看到 NotFound。
+        self.site_revision.fetch_add(1, Ordering::SeqCst);
         self.notify_changed("site-delete");
         Ok(())
     }

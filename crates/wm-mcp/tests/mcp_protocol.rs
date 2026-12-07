@@ -627,18 +627,34 @@ fn get_attachment_returns_zentao_auth_required_and_local_image() {
 #[test]
 fn get_attachment_returns_zentao_image_content_and_resource_blob() {
     use todo_core::integrations::fake::FakeFileResponse;
+    use todo_core::{RemoteFileMetadata, RemoteFilePrincipal};
 
     let (service, db, adapter) = setup_with_pages_and_adapter(
         McpPermissions::none(),
         vec![FakePage::new(vec![imported_task_with_image()])],
     );
     configure_site_and_sync(&service);
-    // 受控通道返回一张真实 PNG 魔数的位图。
+    // 受控通道返回一张真实 PNG 魔数的位图，并声明它属于远端任务 700。
     let png: Vec<u8> = {
         let mut v = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
         v.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
         v
     };
+    adapter.set_file_metadata(
+        "91",
+        RemoteFileMetadata {
+            file_id: "91".into(),
+            filename: Some("截图.png".into()),
+            extension: Some("png".into()),
+            object_type: Some("task".into()),
+            object_id: Some("700".into()),
+        },
+        RemoteFilePrincipal {
+            account: "alice".into(),
+            server: "http://192.168.8.253:18888".into(),
+            key: "alice@http://192.168.8.253:18888".into(),
+        },
+    );
     adapter.set_file_response(
         "91",
         FakeFileResponse::Bytes {
@@ -668,12 +684,12 @@ fn get_attachment_returns_zentao_image_content_and_resource_blob() {
         "downloaded"
     );
 
-    // 第二次应命中本地缓存（不再依赖适配器）。
+    // 第二次仍需回源元数据校验；元数据通过后命中缓存，不再下载。
     adapter.set_file_response(
         "91",
         FakeFileResponse::Error(todo_core::AdapterError::non_retryable(
-            "AUTH_REQUIRED",
-            "不应再次访问远端",
+            "REMOTE_UNAVAILABLE",
+            "缓存命中不应再次访问下载端点",
         )),
     );
     let second = call(
@@ -697,6 +713,90 @@ fn get_attachment_returns_zentao_image_content_and_resource_blob() {
         .expect("resources/read 应返回 blob");
     assert!(!blob.is_empty());
     assert_eq!(read["result"]["contents"][0]["mimeType"], "image/png");
+
+    let _ = std::fs::remove_dir_all(db.parent().unwrap());
+}
+
+#[test]
+fn get_attachment_cache_is_not_served_after_remote_permission_revoked() {
+    use todo_core::integrations::fake::FakeFileResponse;
+    use todo_core::{RemoteFileMetadata, RemoteFilePrincipal};
+
+    let (service, db, adapter) = setup_with_pages_and_adapter(
+        McpPermissions::none(),
+        vec![FakePage::new(vec![imported_task_with_image()])],
+    );
+    configure_site_and_sync(&service);
+    let png: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    adapter.set_file_metadata(
+        "91",
+        RemoteFileMetadata {
+            file_id: "91".into(),
+            filename: None,
+            extension: Some("png".into()),
+            object_type: Some("task".into()),
+            object_id: Some("700".into()),
+        },
+        RemoteFilePrincipal {
+            account: "alice".into(),
+            server: "http://192.168.8.253:18888".into(),
+            key: "alice@http://192.168.8.253:18888".into(),
+        },
+    );
+    adapter.set_file_response(
+        "91",
+        FakeFileResponse::Bytes {
+            content_type: Some("application/octet-stream".into()),
+            body: png,
+        },
+    );
+    let handler = McpHandler::new(service.clone());
+    let tasks = service.list_tasks(Default::default()).unwrap();
+    let task_id = tasks.items[0].id.clone();
+    call(
+        &handler,
+        70,
+        "wm_get_attachment",
+        json!({"task_id": task_id, "attachment_id": "att-zentao-91"}),
+    );
+
+    // 远端撤权：缓存不得继续返回；工具与 resources/read 都不给 image/blob。
+    adapter.set_file_metadata_error(
+        "91",
+        todo_core::AdapterError::non_retryable("AUTH_REQUIRED", "已撤权"),
+    );
+    let revoked = call(
+        &handler,
+        71,
+        "wm_get_attachment",
+        json!({"task_id": task_id, "attachment_id": "att-zentao-91"}),
+    );
+    assert_eq!(revoked["result"]["isError"], true);
+    assert_eq!(
+        revoked["result"]["structuredContent"]["error"]["code"],
+        "AUTH_REQUIRED"
+    );
+    assert!(
+        revoked["result"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["type"] != "image"),
+        "撤权后不得返回 image block"
+    );
+    let uri = "wm://tasks/".to_string() + &task_id + "/attachments/att-zentao-91";
+    let read = rpc(&handler, 72, "resources/read", json!({"uri": uri}));
+    assert!(
+        read.get("error").is_some(),
+        "撤权后 resources/read 必须失败"
+    );
+    assert!(service
+        .with_db(|db| db.get_remote_file_cache(
+            &tasks.items[0].remote.as_ref().expect("远端链接").site_id,
+            "91"
+        ))
+        .unwrap()
+        .is_none());
 
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }

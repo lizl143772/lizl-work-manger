@@ -5,7 +5,10 @@ pub mod services;
 pub mod storage;
 
 pub use error::{Result, TodoError};
-pub use integrations::{AdapterError, ZenTaoAdapter};
+pub use integrations::{
+    AdapterError, FetchedRemoteFile, RemoteFileMetadata, RemoteFilePrincipal, RemoteFileProbe,
+    ZenTaoAdapter,
+};
 pub use models::integration::{
     AppInfo, BindRemoteTaskInput, BindRemoteTaskResult, CliProbe, CreateRemoteTaskPayload,
     ExecutionInfo, IntegrationConfig, IntegrationSiteInput, McpPermissions, OperationInfo,

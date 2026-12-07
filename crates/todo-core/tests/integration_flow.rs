@@ -15,7 +15,9 @@ use todo_core::models::integration::{
     RemoteTaskData, ResolveUnknownOperationInput, SyncInput,
 };
 use todo_core::models::task::{TaskQuery, TaskUpdateInput};
-use todo_core::{AdapterError, WorkManagerService, ZenTaoAdapter};
+use todo_core::{
+    AdapterError, RemoteFileMetadata, RemoteFilePrincipal, WorkManagerService, ZenTaoAdapter,
+};
 
 fn temp_db(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("wm-core-test-{}-{}", tag, uuid::Uuid::new_v4()));
@@ -1457,6 +1459,7 @@ fn clone_rejection_is_read_only_before_migration_and_recovery() {
             ALTER TABLE tasks DROP COLUMN content_hash;
             ALTER TABLE tasks DROP COLUMN last_synced_desc_hash;
             ALTER TABLE tasks DROP COLUMN remote_desc_conflict;
+            DROP TABLE IF EXISTS remote_file_cache;
             DELETE FROM schema_migrations WHERE version >= 11;
             ",
         )
@@ -2302,7 +2305,7 @@ fn source_label_survives_inaccessible_remote() {
     cleanup(&db);
 }
 
-// ---------- item114 受控远端图片读取 ----------
+// ---------- item114 r2 受控远端图片读取 ----------
 
 fn png_bytes(seed: u8) -> Vec<u8> {
     let mut v = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
@@ -2340,21 +2343,90 @@ fn image_attachment_id(service: &WorkManagerService) -> (String, String) {
     (task.id, att.id.clone())
 }
 
-#[test]
-fn controlled_image_fetch_caches_and_serves_from_cache() {
-    let (service, adapter, db) = setup_image_service("remote-image-cache");
-    let site_id = configure_site(&service);
-    run_sync_for(&service, &site_id);
-    let (task_id, attachment_id) = image_attachment_id(&service);
+fn test_principal(account: &str, server: &str) -> RemoteFilePrincipal {
+    RemoteFilePrincipal {
+        account: account.into(),
+        server: server.into(),
+        key: format!("{}@{}", account, server),
+    }
+}
 
-    let bytes = png_bytes(1);
+fn test_metadata(remote_id: &str) -> RemoteFileMetadata {
+    RemoteFileMetadata {
+        file_id: "91".into(),
+        filename: Some("截图.png".into()),
+        extension: Some("png".into()),
+        object_type: Some("task".into()),
+        object_id: Some(remote_id.into()),
+    }
+}
+
+fn set_image_metadata(adapter: &FakeAdapter, remote_id: &str, account: &str, server: &str) {
+    adapter.set_file_metadata(
+        "91",
+        test_metadata(remote_id),
+        test_principal(account, server),
+    );
+}
+
+fn set_image_bytes(adapter: &FakeAdapter, bytes: Vec<u8>) {
     adapter.set_file_response(
         "91",
         FakeFileResponse::Bytes {
             content_type: Some("application/octet-stream".into()),
-            body: bytes.clone(),
+            body: bytes,
         },
     );
+}
+
+fn set_download_error(adapter: &FakeAdapter, code: &str) {
+    adapter.set_file_response(
+        "91",
+        FakeFileResponse::Error(AdapterError::non_retryable(code, "fake 下载失败")),
+    );
+}
+
+fn image_cache_dir(db: &PathBuf, service: &WorkManagerService, site_id: &str) -> PathBuf {
+    let (space_id, _) = service.space_identity();
+    db.parent()
+        .unwrap()
+        .join("remote-file-cache")
+        .join(space_id)
+        .join(site_id)
+}
+
+fn disable_site(service: &WorkManagerService, site_id: &str) {
+    service
+        .update_site(
+            site_id,
+            IntegrationSiteInput {
+                timezone: None,
+                name: "fake".into(),
+                base_url: "http://fake.local".into(),
+                profile_ref: Some("default".into()),
+                account: Some("alice".into()),
+                display_name: Some("Alice".into()),
+                execution_ids: vec![1],
+                history_days: Some(0),
+                interval_minutes: Some(5),
+                enabled: Some(false),
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn controlled_image_fetch_revalidates_metadata_and_serves_cache() {
+    let (service, adapter, db) = setup_image_service("remote-image-cache");
+    let site_id = configure_site(&service);
+    run_sync_for(&service, &site_id);
+    let (task_id, attachment_id) = image_attachment_id(&service);
+    let principal = test_principal("alice", "http://fake.local");
+
+    let bytes = png_bytes(1);
+    set_image_metadata(&adapter, "1", "alice", "http://fake.local");
+    set_image_bytes(&adapter, bytes.clone());
+
     let first = service
         .fetch_task_attachment(&task_id, &attachment_id, None)
         .unwrap();
@@ -2362,23 +2434,23 @@ fn controlled_image_fetch_caches_and_serves_from_cache() {
     assert_eq!(first.data, bytes);
     assert!(!first.from_cache);
     assert_eq!(first.read_state, "downloaded");
+    assert_eq!(first.principal_key, principal.key);
+    assert_eq!(adapter.metadata_calls(), 1);
+    assert_eq!(adapter.download_calls(), 1);
+    assert_eq!(adapter.last_download_profile(), Some(principal.key.clone()));
 
-    // 远端不可用时仍能从缓存读取。
-    adapter.set_file_response(
-        "91",
-        FakeFileResponse::Error(AdapterError::non_retryable(
-            "AUTH_REQUIRED",
-            "不应再访问远端",
-        )),
-    );
+    // 第二次仍必须回源校验元数据；元数据通过后直接交付缓存，不再下载。
+    set_download_error(&adapter, "REMOTE_UNAVAILABLE");
     let second = service
         .fetch_task_attachment(&task_id, &attachment_id, None)
         .unwrap();
     assert!(second.from_cache);
     assert_eq!(second.data, bytes);
     assert_eq!(second.sha256, first.sha256);
+    assert_eq!(adapter.metadata_calls(), 2);
+    assert_eq!(adapter.download_calls(), 1, "缓存命中不应重新下载");
 
-    // 元数据视图应标注 cached，且仍不夹带 base64。
+    // 元数据视图应标注 cached，且仍不夹带 base64；内联 files 为空不影响校验。
     let view = service.get_task_content(&task_id, false).unwrap();
     let att = view
         .attachments
@@ -2394,24 +2466,40 @@ fn controlled_image_fetch_caches_and_serves_from_cache() {
 }
 
 #[test]
-fn controlled_image_fetch_rejects_auth_html_and_oversize() {
+fn controlled_image_fetch_rejects_metadata_auth_html_and_oversize() {
     let (service, adapter, db) = setup_image_service("remote-image-reject");
     let site_id = configure_site(&service);
     run_sync_for(&service, &site_id);
     let (task_id, attachment_id) = image_attachment_id(&service);
 
-    // 缺登录态
-    adapter.set_file_response(
+    // 元数据阶段 401：不得交付任何字节，也不应发起下载。
+    adapter.set_file_metadata_error(
         "91",
-        FakeFileResponse::Error(AdapterError::non_retryable("AUTH_REQUIRED", "需要登录")),
+        AdapterError::non_retryable("AUTH_REQUIRED", "需要登录"),
     );
     let err = service
         .fetch_task_attachment(&task_id, &attachment_id, None)
         .unwrap_err();
     assert_eq!(err.code, "AUTH_REQUIRED");
     assert_eq!(err.next_action.as_deref(), Some("login_zentao_cli"));
+    assert_eq!(adapter.download_calls(), 0);
 
-    // 200 HTML（登录页）不能当图片
+    // 元数据 404。
+    adapter.set_file_metadata_error("91", AdapterError::non_retryable("NOT_FOUND", "不存在"));
+    let err = service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap_err();
+    assert_eq!(err.code, "NOT_FOUND");
+
+    // 元数据网络失败：不得交付旧字节。
+    adapter.set_file_metadata_error("91", AdapterError::new("REMOTE_UNAVAILABLE", "网络失败"));
+    let err = service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap_err();
+    assert_eq!(err.code, "REMOTE_UNAVAILABLE");
+
+    // 200 HTML（登录页）不能当图片。
+    set_image_metadata(&adapter, "1", "alice", "http://fake.local");
     adapter.set_file_response(
         "91",
         FakeFileResponse::Bytes {
@@ -2424,7 +2512,7 @@ fn controlled_image_fetch_rejects_auth_html_and_oversize() {
         .unwrap_err();
     assert_eq!(err.code, "UNSUPPORTED_MEDIA_TYPE");
 
-    // 魔数与声明不一致
+    // 魔数与声明不一致。
     adapter.set_file_response(
         "91",
         FakeFileResponse::Bytes {
@@ -2437,18 +2525,193 @@ fn controlled_image_fetch_rejects_auth_html_and_oversize() {
         .unwrap_err();
     assert_eq!(err.code, "UNSUPPORTED_MEDIA_TYPE");
 
-    // 超限
-    adapter.set_file_response(
-        "91",
-        FakeFileResponse::Bytes {
-            content_type: Some("application/octet-stream".into()),
-            body: png_bytes(3),
-        },
-    );
+    // 超限。
+    set_image_bytes(&adapter, png_bytes(3));
     let err = service
         .fetch_task_attachment(&task_id, &attachment_id, Some(4))
         .unwrap_err();
     assert_eq!(err.code, "TOO_LARGE");
+
+    cleanup(&db);
+}
+
+#[test]
+fn controlled_image_cache_is_invalidated_on_permission_revocation() {
+    let (service, adapter, db) = setup_image_service("remote-image-revoke");
+    let site_id = configure_site(&service);
+    run_sync_for(&service, &site_id);
+    let (task_id, attachment_id) = image_attachment_id(&service);
+
+    set_image_metadata(&adapter, "1", "alice", "http://fake.local");
+    set_image_bytes(&adapter, png_bytes(4));
+    service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap();
+    let record = service
+        .with_db(|db| db.get_remote_file_cache(&site_id, "91"))
+        .unwrap()
+        .expect("应写入缓存记录");
+    let cache_path = image_cache_dir(&db, &service, &site_id).join(&record.cache_key);
+    assert!(cache_path.is_file());
+
+    // 登录过期/撤权：元数据 401 → 缓存记录与文件都被清理，且不交付旧字节。
+    adapter.set_file_metadata_error(
+        "91",
+        AdapterError::non_retryable("AUTH_REQUIRED", "登录已过期"),
+    );
+    let err = service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap_err();
+    assert_eq!(err.code, "AUTH_REQUIRED");
+    assert!(service
+        .with_db(|db| db.get_remote_file_cache(&site_id, "91"))
+        .unwrap()
+        .is_none());
+    assert!(!cache_path.exists());
+
+    // 重新缓存后元数据 404 同样失效。
+    set_image_metadata(&adapter, "1", "alice", "http://fake.local");
+    set_image_bytes(&adapter, png_bytes(5));
+    service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap();
+    adapter.set_file_metadata_error("91", AdapterError::non_retryable("NOT_FOUND", "已删除"));
+    let err = service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap_err();
+    assert_eq!(err.code, "NOT_FOUND");
+    assert!(service
+        .with_db(|db| db.get_remote_file_cache(&site_id, "91"))
+        .unwrap()
+        .is_none());
+
+    // 网络失败：不交付旧字节，但不删除仍可能有效的缓存记录。
+    set_image_metadata(&adapter, "1", "alice", "http://fake.local");
+    set_image_bytes(&adapter, png_bytes(6));
+    service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap();
+    adapter.set_file_metadata_error("91", AdapterError::new("REMOTE_UNAVAILABLE", "网络失败"));
+    let err = service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap_err();
+    assert_eq!(err.code, "REMOTE_UNAVAILABLE");
+    assert!(service
+        .with_db(|db| db.get_remote_file_cache(&site_id, "91"))
+        .unwrap()
+        .is_some());
+
+    cleanup(&db);
+}
+
+#[test]
+fn controlled_image_fetch_requires_metadata_to_prove_task_relation() {
+    let (service, adapter, db) = setup_image_service("remote-image-relation");
+    let site_id = configure_site(&service);
+    run_sync_for(&service, &site_id);
+    let (task_id, attachment_id) = image_attachment_id(&service);
+    set_image_bytes(&adapter, png_bytes(7));
+
+    // objectType 不是 task：无法证明属于当前任务，明确拒绝。
+    let mut story = test_metadata("1");
+    story.object_type = Some("story".into());
+    adapter.set_file_metadata("91", story, test_principal("alice", "http://fake.local"));
+    let err = service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap_err();
+    assert_eq!(err.code, "FORBIDDEN");
+    assert_eq!(adapter.download_calls(), 0);
+
+    // objectID 与当前远端任务不一致。
+    let mut other_task = test_metadata("999");
+    other_task.object_id = Some("999".into());
+    adapter.set_file_metadata(
+        "91",
+        other_task,
+        test_principal("alice", "http://fake.local"),
+    );
+    let err = service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap_err();
+    assert_eq!(err.code, "NOT_FOUND");
+
+    // 缺少 objectType/objectID：不能猜测。
+    let mut missing = test_metadata("1");
+    missing.object_type = None;
+    missing.object_id = None;
+    adapter.set_file_metadata("91", missing, test_principal("alice", "http://fake.local"));
+    let err = service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap_err();
+    assert_eq!(err.code, "FORBIDDEN");
+
+    cleanup(&db);
+}
+
+#[test]
+fn controlled_image_cache_is_bound_to_resolved_principal() {
+    let (service, adapter, db) = setup_image_service("remote-image-principal");
+    let site_id = configure_site(&service);
+    run_sync_for(&service, &site_id);
+    let (task_id, attachment_id) = image_attachment_id(&service);
+
+    let principal_a = test_principal("alice", "http://fake.local");
+    let principal_b = test_principal("bob", "http://fake.local");
+    let bytes_a = png_bytes(8);
+    let bytes_b = png_bytes(9);
+
+    set_image_metadata(&adapter, "1", "alice", "http://fake.local");
+    set_image_bytes(&adapter, bytes_a.clone());
+    let fetched_a = service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap();
+    assert_eq!(fetched_a.principal_key, principal_a.key);
+    let record_a = service
+        .with_db(|db| db.get_remote_file_cache(&site_id, "91"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record_a.principal_key.as_deref(),
+        Some(principal_a.key.as_str())
+    );
+    let old_path = image_cache_dir(&db, &service, &site_id).join(&record_a.cache_key);
+
+    // 当前登录主体换成 B：不得交付 A 的旧字节；按 B 重新下载并更新主体绑定。
+    set_image_metadata(&adapter, "1", "bob", "http://fake.local");
+    set_image_bytes(&adapter, bytes_b.clone());
+    let fetched_b = service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap();
+    assert!(!fetched_b.from_cache);
+    assert_eq!(fetched_b.data, bytes_b);
+    assert_eq!(fetched_b.principal_key, principal_b.key);
+    assert_eq!(
+        adapter.last_download_profile(),
+        Some(principal_b.key.clone())
+    );
+    let record_b = service
+        .with_db(|db| db.get_remote_file_cache(&site_id, "91"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record_b.principal_key.as_deref(),
+        Some(principal_b.key.as_str())
+    );
+    assert!(!old_path.exists(), "旧主体缓存文件应被清理");
+
+    // 新主体不可见：拒绝并清理当前记录。
+    adapter.set_file_metadata_error(
+        "91",
+        AdapterError::non_retryable("AUTH_REQUIRED", "B 无权访问"),
+    );
+    let err = service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap_err();
+    assert_eq!(err.code, "AUTH_REQUIRED");
+    assert!(service
+        .with_db(|db| db.get_remote_file_cache(&site_id, "91"))
+        .unwrap()
+        .is_none());
 
     cleanup(&db);
 }
@@ -2460,13 +2723,8 @@ fn controlled_image_fetch_enforces_task_visibility_and_site_isolation() {
     run_sync_for(&service, &site_a);
     let (task_a, attachment_a) = image_attachment_id(&service);
     let bytes_a = png_bytes(10);
-    adapter.set_file_response(
-        "91",
-        FakeFileResponse::Bytes {
-            content_type: Some("application/octet-stream".into()),
-            body: bytes_a.clone(),
-        },
-    );
+    set_image_metadata(&adapter, "1", "alice", "http://fake.local");
+    set_image_bytes(&adapter, bytes_a.clone());
     let fetched_a = service
         .fetch_task_attachment(&task_a, &attachment_a, None)
         .unwrap();
@@ -2508,13 +2766,8 @@ fn controlled_image_fetch_enforces_task_visibility_and_site_isolation() {
         .id
         .clone();
     let bytes_b = png_bytes(11);
-    adapter.set_file_response(
-        "91",
-        FakeFileResponse::Bytes {
-            content_type: Some("application/octet-stream".into()),
-            body: bytes_b.clone(),
-        },
-    );
+    set_image_metadata(&adapter, "2", "alice", "http://site-b.local:8080");
+    set_image_bytes(&adapter, bytes_b.clone());
     let fetched_b = service
         .fetch_task_attachment(&task_b.id, &attachment_b, None)
         .unwrap();
@@ -2540,23 +2793,7 @@ fn controlled_image_fetch_enforces_task_visibility_and_site_isolation() {
     assert_eq!(err.code, "NOT_FOUND");
 
     // 站点停用后不能继续读取，且旧缓存被清理。
-    service
-        .update_site(
-            &site_a,
-            IntegrationSiteInput {
-                timezone: None,
-                name: "fake".into(),
-                base_url: "http://fake.local".into(),
-                profile_ref: Some("default".into()),
-                account: Some("alice".into()),
-                display_name: Some("Alice".into()),
-                execution_ids: vec![1],
-                history_days: Some(0),
-                interval_minutes: Some(5),
-                enabled: Some(false),
-            },
-        )
-        .unwrap();
+    disable_site(&service, &site_a);
     let err = service
         .fetch_task_attachment(&task_a, &attachment_a, None)
         .unwrap_err();
@@ -2579,13 +2816,8 @@ fn controlled_image_fetch_does_not_write_new_space_after_switch() {
     let site_id = configure_site(&service);
     run_sync_for(&service, &site_id);
     let (task_id, attachment_id) = image_attachment_id(&service);
-    adapter.set_file_response(
-        "91",
-        FakeFileResponse::Bytes {
-            content_type: Some("application/octet-stream".into()),
-            body: png_bytes(20),
-        },
-    );
+    set_image_metadata(&adapter, "1", "alice", "http://fake.local");
+    set_image_bytes(&adapter, png_bytes(20));
     let other = temp_db("remote-image-switch-target");
     let other_for_hook = other.clone();
     let service_for_hook = service.clone();
@@ -2608,4 +2840,130 @@ fn controlled_image_fetch_does_not_write_new_space_after_switch() {
 
     cleanup(&db);
     cleanup(&other);
+}
+
+#[test]
+fn controlled_image_fetch_cancels_when_site_changes_during_metadata() {
+    let (service, adapter, db) = setup_image_service("remote-image-site-metadata");
+    let site_id = configure_site(&service);
+    run_sync_for(&service, &site_id);
+    let (task_id, attachment_id) = image_attachment_id(&service);
+    set_image_metadata(&adapter, "1", "alice", "http://fake.local");
+    set_image_bytes(&adapter, png_bytes(21));
+    let service_for_hook = service.clone();
+    let site_for_hook = site_id.clone();
+    adapter.set_metadata_hook(Arc::new(move || {
+        disable_site(&service_for_hook, &site_for_hook);
+    }));
+
+    let err = service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap_err();
+    assert_eq!(err.code, "SITE_CHANGED");
+    assert_eq!(adapter.download_calls(), 0, "站点变化后不得继续下载");
+    assert_eq!(
+        service
+            .with_db(|db| db.list_remote_file_cache_for_site(&site_id))
+            .unwrap()
+            .len(),
+        0
+    );
+
+    cleanup(&db);
+}
+
+#[test]
+fn controlled_image_fetch_cancels_when_site_changes_during_download() {
+    let (service, adapter, db) = setup_image_service("remote-image-site-download");
+    let site_id = configure_site(&service);
+    run_sync_for(&service, &site_id);
+    let (task_id, attachment_id) = image_attachment_id(&service);
+    set_image_metadata(&adapter, "1", "alice", "http://fake.local");
+    set_image_bytes(&adapter, png_bytes(22));
+    let service_for_hook = service.clone();
+    let site_for_hook = site_id.clone();
+    adapter.set_fetch_hook(Arc::new(move || {
+        disable_site(&service_for_hook, &site_for_hook);
+    }));
+
+    let err = service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap_err();
+    assert_eq!(err.code, "SITE_CHANGED");
+    assert_eq!(
+        service
+            .with_db(|db| db.list_remote_file_cache_for_site(&site_id))
+            .unwrap()
+            .len(),
+        0,
+        "站点变化后不得落入旧身份缓存"
+    );
+
+    cleanup(&db);
+}
+
+#[test]
+fn controlled_image_fetch_cancels_when_site_changes_before_cache_return() {
+    let (service, adapter, db) = setup_image_service("remote-image-site-cache-hit");
+    let site_id = configure_site(&service);
+    run_sync_for(&service, &site_id);
+    let (task_id, attachment_id) = image_attachment_id(&service);
+    set_image_metadata(&adapter, "1", "alice", "http://fake.local");
+    set_image_bytes(&adapter, png_bytes(23));
+    service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap();
+
+    let service_for_hook = service.clone();
+    let site_for_hook = site_id.clone();
+    adapter.set_metadata_hook(Arc::new(move || {
+        disable_site(&service_for_hook, &site_for_hook);
+    }));
+    let err = service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap_err();
+    assert_eq!(err.code, "SITE_CHANGED");
+    assert_eq!(adapter.download_calls(), 1, "缓存命中不应重新下载");
+    assert_eq!(
+        service
+            .with_db(|db| db.list_remote_file_cache_for_site(&site_id))
+            .unwrap()
+            .len(),
+        0
+    );
+
+    cleanup(&db);
+}
+
+#[test]
+fn controlled_image_cache_cleanup_removes_only_orphan_cache_files() {
+    let (service, adapter, db) = setup_image_service("remote-image-orphan");
+    let site_id = configure_site(&service);
+    run_sync_for(&service, &site_id);
+    let (task_id, attachment_id) = image_attachment_id(&service);
+    set_image_metadata(&adapter, "1", "alice", "http://fake.local");
+    set_image_bytes(&adapter, png_bytes(24));
+    service
+        .fetch_task_attachment(&task_id, &attachment_id, None)
+        .unwrap();
+
+    let dir = image_cache_dir(&db, &service, &site_id);
+    let orphan = dir.join("999-0123456789abcdef.png");
+    let keep = dir.join("keep.txt");
+    let subdir = dir.join("sub");
+    std::fs::write(&orphan, b"orphan").unwrap();
+    std::fs::write(&keep, b"keep").unwrap();
+    std::fs::create_dir_all(&subdir).unwrap();
+
+    service.cleanup_remote_file_cache().unwrap();
+    assert!(!orphan.exists(), "无记录引用的缓存文件应被清理");
+    assert!(keep.exists(), "非缓存命名的文件不得删除");
+    assert!(subdir.is_dir(), "不得递归进入/删除子目录");
+    let record = service
+        .with_db(|db| db.get_remote_file_cache(&site_id, "91"))
+        .unwrap()
+        .unwrap();
+    assert!(dir.join(record.cache_key).is_file(), "被引用缓存必须保留");
+
+    cleanup(&db);
 }

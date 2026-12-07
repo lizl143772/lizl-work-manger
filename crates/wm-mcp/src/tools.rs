@@ -90,7 +90,7 @@ pub fn tool_definitions(permissions: &todo_core::McpPermissions) -> Value {
         read_tool(
             "wm_get_attachment",
             "按需读取附件",
-            "按 wm_get_task 返回的 attachment_id 读取单个附件。source=local 的本地粘贴图片与 source=zentao 的站内图片在字节上限内返回 MCP image content（默认 2 MiB，硬上限 5 MiB），超限返回结构化 TOO_LARGE；图片经文件魔数校验，HTML/SVG/文本不会作为位图返回，不做未请求的 OCR。站内图片通过受控通道按需读取：只使用本机 zentao-cli 已登录 profile，AI 无需也不应知道下载地址、cookie、token 或缓存路径；未登录/无权限分别返回 AUTH_REQUIRED/FORBIDDEN 与下一步。source=external 只返回外链。",
+            "按 wm_get_task 返回的 attachment_id 读取单个附件。source=local 的本地粘贴图片与 source=zentao 的站内图片在字节上限内返回 MCP image content（默认 2 MiB，硬上限 5 MiB），超限返回结构化 TOO_LARGE；图片经文件魔数校验，HTML/SVG/文本不会作为位图返回，不做未请求的 OCR。站内图片通过受控通道按需读取：只使用本机 zentao-cli 已登录 profile，每次读取（含缓存命中）都先回源校验文件元数据与当前任务归属；未登录/无权限/网络失败分别返回 AUTH_REQUIRED/FORBIDDEN/REMOTE_UNAVAILABLE，401/403/404 会使相关缓存失效且不交付旧字节。AI 无需也不应知道下载地址、cookie、token 或缓存路径。source=external 只返回外链。",
             json!({"type":"object","properties":{
                 "data_space_id":{"type":"string"},
                 "task_id":{"type":"string"},

@@ -560,7 +560,7 @@ impl Database {
 
     // ---------- 远端附件缓存元数据 ----------
 
-    const REMOTE_FILE_CACHE_COLUMNS: &'static str = "site_id, file_id, local_task_id, object_type, object_id, mime, size_bytes, sha256, cache_key, source, read_state, site_origin, fetched_at, expires_at, last_verified_at";
+    const REMOTE_FILE_CACHE_COLUMNS: &'static str = "site_id, file_id, local_task_id, object_type, object_id, mime, size_bytes, sha256, cache_key, source, read_state, site_origin, fetched_at, expires_at, last_verified_at, principal_key, principal_account";
 
     fn map_remote_file_cache(row: &rusqlite::Row) -> rusqlite::Result<RemoteFileCacheRecord> {
         Ok(RemoteFileCacheRecord {
@@ -579,6 +579,8 @@ impl Database {
             fetched_at: row.get(12)?,
             expires_at: row.get(13)?,
             last_verified_at: row.get(14)?,
+            principal_key: row.get(15)?,
+            principal_account: row.get(16)?,
         })
     }
 
@@ -586,8 +588,9 @@ impl Database {
         self.conn.execute(
             "INSERT INTO remote_file_cache
              (site_id, file_id, local_task_id, object_type, object_id, mime, size_bytes, sha256,
-              cache_key, source, read_state, site_origin, fetched_at, expires_at, last_verified_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+              cache_key, source, read_state, site_origin, fetched_at, expires_at, last_verified_at,
+              principal_key, principal_account)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
              ON CONFLICT(site_id, file_id) DO UPDATE SET
                local_task_id = excluded.local_task_id,
                object_type = excluded.object_type,
@@ -601,7 +604,9 @@ impl Database {
                site_origin = excluded.site_origin,
                fetched_at = excluded.fetched_at,
                expires_at = excluded.expires_at,
-               last_verified_at = excluded.last_verified_at",
+               last_verified_at = excluded.last_verified_at,
+               principal_key = excluded.principal_key,
+               principal_account = excluded.principal_account",
             params![
                 record.site_id,
                 record.file_id,
@@ -618,6 +623,8 @@ impl Database {
                 record.fetched_at,
                 record.expires_at,
                 record.last_verified_at,
+                record.principal_key,
+                record.principal_account,
             ],
         )?;
         Ok(())

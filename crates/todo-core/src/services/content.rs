@@ -191,6 +191,8 @@ pub struct ContentSource {
     pub attachments_json: Option<String>,
     pub site_id: Option<String>,
     pub site_base_url: Option<String>,
+    /// 与 `site_id` 同一条 remote_link 的远端任务 ID（用于附件归属校验）。
+    pub remote_id: Option<String>,
     /// 从远端快照 `files` / `storyFiles` 解析出的附件元数据。
     pub remote_files: Vec<RemoteFileMeta>,
     /// 本站点已缓存的远端附件元数据（用于标注 cached/downloadable）。
@@ -341,7 +343,14 @@ pub fn derive_view(src: &ContentSource, include_raw: bool) -> ContentView {
                 .as_deref()
                 .map(|value| !is_expired(value, now))
                 .unwrap_or(true);
-            if origin_ok && not_expired {
+            // v16 起缓存必须绑定实际登录主体；v15 旧记录（NULL）按 stale 处理，
+            // 真正交付前仍会回源校验并重新绑定。
+            let principal_bound = record
+                .principal_key
+                .as_deref()
+                .map(|value| !value.trim().is_empty())
+                .unwrap_or(false);
+            if origin_ok && not_expired && principal_bound {
                 attachment.read_state = "cached".into();
                 attachment.cache_state = "cached".into();
                 attachment.cached_size_bytes = Some(record.size_bytes);
@@ -939,6 +948,11 @@ fn join_url(base: &str, path: &str) -> String {
 /// 缓存失效边界，也用于下载前的站点校验，因此保持纯函数、可单测。
 pub fn site_origin(base_url: &str) -> Option<String> {
     let trimmed = base_url.trim();
+    // 与官方 normalizeSiteUrl 对齐：拒绝空白、query、hash，避免把不同站点混为一谈。
+    if trimmed.chars().any(|c| c.is_whitespace()) || trimmed.contains('?') || trimmed.contains('#')
+    {
+        return None;
+    }
     let (scheme, rest) = trimmed.split_once("://")?;
     let scheme = scheme.trim().to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
@@ -1588,6 +1602,7 @@ mod tests {
             ),
             site_id: Some(SITE.into()),
             site_base_url: Some(BASE.into()),
+            remote_id: Some("76".into()),
             remote_files: vec![RemoteFileMeta {
                 file_id: Some("91".into()),
                 filename: Some("截图.png".into()),
@@ -1654,6 +1669,8 @@ mod tests {
                 source: "zentao".into(),
                 read_state: "cached".into(),
                 site_origin: site_origin(BASE).unwrap(),
+                principal_key: Some("alice@http://192.168.8.253:18888".into()),
+                principal_account: Some("alice".into()),
                 fetched_at: "2026-01-01T00:00:00+00:00".into(),
                 expires_at: Some("2099-01-01T00:00:00+00:00".into()),
                 last_verified_at: None,
@@ -1675,6 +1692,19 @@ mod tests {
         let mut stale = base.clone();
         stale.site_base_url = Some("http://other.example.com:18888".into());
         let view = derive_view(&stale, false);
+        let att = view
+            .attachments
+            .iter()
+            .find(|a| a.file_id.as_deref() == Some("91"))
+            .unwrap();
+        assert_eq!(att.read_state, "downloadable");
+        assert_eq!(att.cache_state, "stale");
+
+        // v15 旧记录（未绑定登录主体）同样按 stale 处理，交付前必须重新绑定。
+        let mut unbound = base.clone();
+        unbound.cached_files[0].principal_key = None;
+        unbound.cached_files[0].principal_account = None;
+        let view = derive_view(&unbound, false);
         let att = view
             .attachments
             .iter()

@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::integrations::{AdapterError, FetchedRemoteFile, ZenTaoAdapter};
+use crate::integrations::{
+    AdapterError, FetchedRemoteFile, RemoteFileMetadata, RemoteFilePrincipal, RemoteFileProbe,
+    ZenTaoAdapter,
+};
 use crate::models::integration::{
     CliProbe, CreateRemoteTaskPayload, ExecutionInfo, OptionItem, RemoteTaskData, RemoteTaskPage,
     SiteConfig, SyncScope, ZenTaoContext,
@@ -54,6 +57,15 @@ pub enum FakeFileResponse {
     Error(AdapterError),
 }
 
+#[derive(Clone, Debug)]
+pub enum FakeMetadataResponse {
+    Ok {
+        metadata: RemoteFileMetadata,
+        principal: RemoteFilePrincipal,
+    },
+    Error(AdapterError),
+}
+
 pub struct FakeAdapter {
     pub pages: Mutex<Vec<FakePage>>,
     pub fail_pages: Mutex<HashSet<u32>>,
@@ -67,8 +79,16 @@ pub struct FakeAdapter {
     pub list_hook: Mutex<Option<Arc<dyn Fn(u32) + Send + Sync>>>,
     /// 受控下载的响应注入，按 file_id 索引；未配置时返回 AUTH_REQUIRED。
     pub file_responses: Mutex<HashMap<String, FakeFileResponse>>,
-    /// 下载开始前的钩子（用于切库/取消等竞态测试）。
+    /// 受控元数据校验响应，按 file_id 索引；未配置时 fail-closed。
+    pub file_metadata: Mutex<HashMap<String, FakeMetadataResponse>>,
+    /// 下载开始前的钩子（用于切库/站点变更等竞态测试）。
     pub fetch_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 元数据校验开始前的钩子（确定性屏障，不用 sleep）。
+    pub metadata_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub metadata_calls: AtomicUsize,
+    pub download_calls: AtomicUsize,
+    /// 最近一次下载显式传入的 profile key（用于验证元数据/下载主体一致）。
+    pub last_download_profile: Mutex<Option<String>>,
     pub context: Mutex<ZenTaoContext>,
     pub executions: Mutex<Vec<ExecutionInfo>>,
     pub probe: Mutex<CliProbe>,
@@ -88,7 +108,12 @@ impl FakeAdapter {
             get_task_error: Mutex::new(None),
             list_hook: Mutex::new(None),
             file_responses: Mutex::new(HashMap::new()),
+            file_metadata: Mutex::new(HashMap::new()),
             fetch_hook: Mutex::new(None),
+            metadata_hook: Mutex::new(None),
+            metadata_calls: AtomicUsize::new(0),
+            download_calls: AtomicUsize::new(0),
+            last_download_profile: Mutex::new(None),
             context: Mutex::new(ZenTaoContext {
                 site_id: "site-fake".into(),
                 execution_id: 1,
@@ -194,6 +219,44 @@ impl FakeAdapter {
 
     pub fn set_fetch_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *self.fetch_hook.lock().unwrap() = Some(hook);
+    }
+
+    pub fn set_metadata_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.metadata_hook.lock().unwrap() = Some(hook);
+    }
+
+    pub fn set_file_metadata(
+        &self,
+        file_id: &str,
+        metadata: RemoteFileMetadata,
+        principal: RemoteFilePrincipal,
+    ) {
+        self.file_metadata.lock().unwrap().insert(
+            file_id.to_string(),
+            FakeMetadataResponse::Ok {
+                metadata,
+                principal,
+            },
+        );
+    }
+
+    pub fn set_file_metadata_error(&self, file_id: &str, error: AdapterError) {
+        self.file_metadata
+            .lock()
+            .unwrap()
+            .insert(file_id.to_string(), FakeMetadataResponse::Error(error));
+    }
+
+    pub fn metadata_calls(&self) -> usize {
+        self.metadata_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn download_calls(&self) -> usize {
+        self.download_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn last_download_profile(&self) -> Option<String> {
+        self.last_download_profile.lock().unwrap().clone()
     }
 
     fn next_remote_id(&self) -> String {
@@ -398,7 +461,12 @@ impl ZenTaoAdapter for FakeAdapter {
         file_id: &str,
         max_bytes: u64,
         _timeout: Duration,
+        profile_key: Option<&str>,
     ) -> Result<FetchedRemoteFile, AdapterError> {
+        self.download_calls.fetch_add(1, Ordering::SeqCst);
+        *self.last_download_profile.lock().unwrap() = profile_key
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         if let Some(hook) = self.fetch_hook.lock().unwrap().clone() {
             hook();
         }
@@ -429,6 +497,40 @@ impl ZenTaoAdapter for FakeAdapter {
                     bytes: body,
                 })
             }
+        }
+    }
+
+    fn fetch_file_metadata(
+        &self,
+        _site: &SiteConfig,
+        file_id: &str,
+        _timeout: Duration,
+    ) -> Result<RemoteFileProbe, AdapterError> {
+        self.metadata_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(hook) = self.metadata_hook.lock().unwrap().clone() {
+            hook();
+        }
+        let response = self
+            .file_metadata
+            .lock()
+            .unwrap()
+            .get(file_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                FakeMetadataResponse::Error(AdapterError::non_retryable(
+                    "AUTH_REQUIRED",
+                    "fake 未配置元数据凭据",
+                ))
+            });
+        match response {
+            FakeMetadataResponse::Error(err) => Err(err),
+            FakeMetadataResponse::Ok {
+                metadata,
+                principal,
+            } => Ok(RemoteFileProbe {
+                metadata,
+                principal,
+            }),
         }
     }
 }

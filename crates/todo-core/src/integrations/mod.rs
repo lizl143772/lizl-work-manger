@@ -21,6 +21,37 @@ pub struct FetchedRemoteFile {
     pub bytes: Vec<u8>,
 }
 
+/// 受控读取实际使用的登录主体（由 helper 解析并返回；**绝不含 token**）。
+///
+/// `key` 是 SDK profile 的 `account@normalizedServer` 完整标识；后续下载必须显式
+/// 用同一个 key，避免元数据校验与下载之间重新选择默认 profile 造成身份漂移。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteFilePrincipal {
+    pub account: String,
+    pub server: String,
+    pub key: String,
+}
+
+/// API v2 文件元数据的白名单字段。
+///
+/// 刻意不包含远端 `size`（该字段是服务器绝对路径，不能持久化/外露），也不包含
+/// 任意其它字段；只保留判定附件身份与任务归属所需的最小信息。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteFileMetadata {
+    pub file_id: String,
+    pub filename: Option<String>,
+    pub extension: Option<String>,
+    pub object_type: Option<String>,
+    pub object_id: Option<String>,
+}
+
+/// 一次受控元数据校验的返回值：远端文件元数据 + 当前解析出的登录主体。
+#[derive(Clone, Debug)]
+pub struct RemoteFileProbe {
+    pub metadata: RemoteFileMetadata,
+    pub principal: RemoteFilePrincipal,
+}
+
 /// 适配器错误。`ambiguous` 表示远端结果未知（超时/连接中断），
 /// 发布流程必须据此标记 unknown，不能盲目重发。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -106,19 +137,36 @@ pub trait ZenTaoAdapter: Send + Sync {
 
     /// 受控读取远端附件（仅供站内图片按需加载）。
     ///
-    /// 实现必须以固定 API 路径 + 已配置站点 origin 构造请求，禁止跟随重定向、
-    /// 禁止转发凭据到其他 origin，并在 `max_bytes` 处截断/报错。默认实现表示
-    /// 该适配器不支持下载。
+    /// 实现必须以**选中的 profile 站点**与固定 API 路径构造请求，禁止跟随重定向、
+    /// 禁止转发凭据到其他 origin，并在 `max_bytes` 处截断/报错。`profile_key` 为
+    /// `None` 时按站点配置解析；显式给出时必须与站点完整身份匹配，不能回退到其它账号。
     fn fetch_file(
         &self,
         _site: &SiteConfig,
         _file_id: &str,
         _max_bytes: u64,
         _timeout: Duration,
+        _profile_key: Option<&str>,
     ) -> Result<FetchedRemoteFile, AdapterError> {
         Err(AdapterError::non_retryable(
             "REMOTE_FILE_UNSUPPORTED",
             "当前适配器不支持受控下载",
+        ))
+    }
+
+    /// 读取远端文件元数据并解析当前登录主体（用于每次交付前的回源校验）。
+    ///
+    /// 默认实现表示该适配器不支持元数据校验；调用方必须 fail-closed，不能因此
+    /// 直接交付旧缓存。
+    fn fetch_file_metadata(
+        &self,
+        _site: &SiteConfig,
+        _file_id: &str,
+        _timeout: Duration,
+    ) -> Result<RemoteFileProbe, AdapterError> {
+        Err(AdapterError::non_retryable(
+            "REMOTE_FILE_UNSUPPORTED",
+            "当前适配器不支持远端文件元数据校验",
         ))
     }
 }

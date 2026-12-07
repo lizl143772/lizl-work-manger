@@ -548,6 +548,12 @@ pub struct RemoteFileCacheRecord {
     pub read_state: String,
     /// 抓取时校验过的站点 `scheme://host:port`；站点改址后旧缓存视为失效。
     pub site_origin: String,
+    /// 抓取时实际使用的 profile 完整标识（`account@normalizedServer`，不含 token）。
+    #[serde(default)]
+    pub principal_key: Option<String>,
+    /// 抓取时实际使用的账号（脱敏展示/排障用；不含 token）。
+    #[serde(default)]
+    pub principal_account: Option<String>,
     pub fetched_at: String,
     pub expires_at: Option<String>,
     pub last_verified_at: Option<String>,
