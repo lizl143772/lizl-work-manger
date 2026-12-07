@@ -117,6 +117,7 @@ const showProjectBadge = computed(() => (projectStore.currentViewId === 'inbox' 
 
 /** 远端原始状态 → 中文徽标；保留原始值，不把取消/暂停混成完成 */
 const remoteStateLabel = computed(() => {
+  if (props.task.remote?.availability === 'inaccessible') return '不可访问';
   const state = props.task.remote?.remote_state;
   switch (state) {
     case 'todo': return '未开始';

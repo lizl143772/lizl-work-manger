@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauri::{Emitter, Manager, RunEvent};
 use todo_core::integrations::zentao::CliZenTaoAdapter;
-use todo_core::{McpPermissions, McpRuntimeConfig, SyncInput, WorkManagerService};
+use todo_core::{McpPermissions, McpRuntimeConfig, ServiceError, SyncInput, WorkManagerService};
 use wm_mcp::McpHandler;
 
 use mcp_settings::InstanceEntry;
@@ -102,6 +102,62 @@ fn resolve_db_path(app: &tauri::AppHandle) -> (PathBuf, Option<String>) {
     (default_db_path(app), None)
 }
 
+/// 启动时安全打开数据库：克隆/不可确认/其他打开错误都不得先改写目标文件。
+/// 失败时回落到默认库或应用配置目录下的 recovery.db，并把原因写进启动提示。
+fn open_safe_service(
+    app: &tauri::AppHandle,
+    configured: PathBuf,
+    configured_notice: Option<String>,
+    adapter: Arc<dyn todo_core::ZenTaoAdapter>,
+    registry_path: Option<PathBuf>,
+) -> Result<(WorkManagerService, Option<String>), ServiceError> {
+    match WorkManagerService::open_with_registry(
+        &configured,
+        adapter.clone(),
+        registry_path.clone(),
+    ) {
+        Ok(service) => return Ok((service, configured_notice)),
+        Err(err) => {
+            let reason = err.message.clone();
+            let mut fallbacks: Vec<PathBuf> = Vec::new();
+            let default = default_db_path(app);
+            if default != configured {
+                fallbacks.push(default);
+            }
+            if let Some(dir) = app.path().app_config_dir().ok() {
+                let recovery_dir = dir.join("data");
+                let _ = fs::create_dir_all(&recovery_dir);
+                fallbacks.push(recovery_dir.join("recovery.db"));
+            }
+            for fallback in fallbacks {
+                if fallback == configured {
+                    continue;
+                }
+                if let Some(parent) = fallback.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Ok(service) = WorkManagerService::open_with_registry(
+                    &fallback,
+                    adapter.clone(),
+                    registry_path.clone(),
+                ) {
+                    let path_note = format!(
+                        "配置的数据库未能安全打开（{}），当前已启动安全库 {}；原文件未被修改。请在设置页核查并明确处理克隆/路径后再切换。",
+                        reason,
+                        fallback.to_string_lossy()
+                    );
+                    let notice = match configured_notice {
+                        Some(existing) => Some(format!("{}；{}", existing, path_note)),
+                        None => Some(path_note),
+                    };
+                    return Ok((service, notice));
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -114,16 +170,20 @@ pub fn run() {
                 fs::create_dir_all(parent).unwrap_or(());
             }
 
-            let adapter = Arc::new(CliZenTaoAdapter::new());
+            let adapter: Arc<dyn todo_core::ZenTaoAdapter> = Arc::new(CliZenTaoAdapter::new());
             let registry_path = app
                 .path()
                 .app_config_dir()
                 .ok()
                 .map(|d| d.join("space-registry.json"));
-            let service = Arc::new(
-                WorkManagerService::open_with_registry(&db_path, adapter, registry_path)
-                    .expect("Failed to initialize work manager service"),
-            );
+            let (service, startup_notice) = open_safe_service(
+                app.handle(),
+                db_path.clone(),
+                notice,
+                adapter,
+                registry_path,
+            )?;
+            let service = Arc::new(service);
 
             // 后台同步 / MCP 写入后通知页面刷新受影响视图。
             let handle = app.handle().clone();
@@ -233,7 +293,7 @@ pub fn run() {
 
             app.manage(AppState {
                 service,
-                startup_notice: Mutex::new(notice),
+                startup_notice: Mutex::new(startup_notice),
                 mcp: mcp_state,
                 mcp_shutdown: shutdown,
             });

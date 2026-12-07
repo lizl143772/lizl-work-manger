@@ -17,6 +17,79 @@ use crate::models::integration::{
 use crate::models::task::{Task, TaskStatus};
 use crate::storage::db::Database;
 
+/// 切库/启动前的只读身份探测结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SpaceIdentity {
+    /// 文件不存在（合法新库路径）。
+    Missing,
+    /// 文件存在但没有 data_space_meta（旧 schema），可迁移。
+    Legacy,
+    /// 已确认的空间身份。
+    Known(String),
+    /// 只读模式无法确认（例如未合并 WAL）；需要用户显式允许才可打开。
+    Unverifiable(String),
+}
+
+fn sidecar_path(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{}{}", path.to_string_lossy(), suffix))
+}
+
+/// 带未合并 WAL 的库无法用 immutable 读取最新身份；复制到临时目录后读取，
+/// 原始文件与侧车完全不变。仅在只读探测无法确认时使用。
+fn inspect_identity_via_temp_copy(path: &std::path::Path) -> Option<SpaceIdentity> {
+    let dir = std::env::temp_dir().join(format!("wm-inspect-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let main_copy = dir.join("inspect.db");
+    let mut copied = false;
+    for suffix in ["", "-wal", "-shm"] {
+        let from = sidecar_path(path, suffix);
+        if from.exists() {
+            let to = if suffix.is_empty() {
+                main_copy.clone()
+            } else {
+                sidecar_path(&main_copy, suffix)
+            };
+            if std::fs::copy(&from, &to).is_err() {
+                let _ = std::fs::remove_dir_all(&dir);
+                return None;
+            }
+            copied = true;
+        }
+    }
+    if !copied {
+        let _ = std::fs::remove_dir_all(&dir);
+        return None;
+    }
+    let conn = rusqlite::Connection::open(&main_copy).ok();
+    let result = conn.and_then(|conn| {
+        let has_table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'data_space_meta'",
+                [],
+                |row| row.get(0),
+            )
+            .ok()?;
+        if has_table == 0 {
+            return Some(SpaceIdentity::Legacy);
+        }
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT value FROM data_space_meta WHERE key = 'space_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        Some(match id {
+            Some(id) if !id.trim().is_empty() => SpaceIdentity::Known(id),
+            _ => SpaceIdentity::Legacy,
+        })
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
 /// 远端链接的内部行。
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
@@ -156,30 +229,81 @@ impl Database {
         Ok(())
     }
 
-    /// 只读窥探数据库的 space_id，不触发迁移；用于切库前拒绝克隆库。
-    pub fn peek_space_id(path: &std::path::Path) -> Result<Option<String>> {
+    /// 只读窥探数据库身份，不触发迁移、不创建 WAL/侧车。
+    /// 使用 `immutable=1` 打开，确保被拒绝的克隆/备份字节不变。
+    pub(crate) fn inspect_space_identity(path: &std::path::Path) -> Result<SpaceIdentity> {
         if !path.exists() {
-            return Ok(None);
+            return Ok(SpaceIdentity::Missing);
         }
-        let conn = rusqlite::Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        let has_table: i64 = conn.query_row(
+        let wal = sidecar_path(path, "-wal");
+        let wal_present = wal.metadata().map(|m| m.len() > 0).unwrap_or(false);
+        let text = path.to_string_lossy().to_string();
+        let text = if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+            format!("//{}", rest)
+        } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
+            rest.to_string()
+        } else {
+            text
+        };
+        let normalized = text.replace('\\', "/");
+        let uri = if normalized.starts_with('/') {
+            format!("file:{}?mode=ro&immutable=1", normalized)
+        } else {
+            format!("file:///{}?mode=ro&immutable=1", normalized)
+        };
+        let conn = match rusqlite::Connection::open_with_flags(
+            &uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        ) {
+            Ok(conn) => conn,
+            Err(e) => return Ok(SpaceIdentity::Unverifiable(format!("只读打开失败：{e}"))),
+        };
+        let has_table: i64 = match conn.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'data_space_meta'",
             [],
             |row| row.get(0),
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok(SpaceIdentity::Unverifiable(format!(
+                    "读取 schema 失败：{e}"
+                )))
+            }
+        };
         if has_table == 0 {
-            return Ok(None);
+            return Ok(if wal_present {
+                SpaceIdentity::Unverifiable(
+                    "旧库带未合并的 WAL，无法在只读模式下确认空间身份".into(),
+                )
+            } else {
+                SpaceIdentity::Legacy
+            });
         }
-        Ok(conn
+        let space_id: Option<String> = conn
             .query_row(
                 "SELECT value FROM data_space_meta WHERE key = 'space_id'",
                 [],
-                |row| row.get::<_, String>(0),
+                |row| row.get(0),
             )
-            .optional()?)
+            .optional()
+            .unwrap_or(None);
+        match space_id {
+            Some(id) if !id.trim().is_empty() => Ok(SpaceIdentity::Known(id)),
+            _ if wal_present => Ok(inspect_identity_via_temp_copy(path).unwrap_or_else(|| {
+                SpaceIdentity::Unverifiable(
+                    "数据库带未合并的 WAL，且临时副本也无法确认空间身份".into(),
+                )
+            })),
+            _ => Ok(SpaceIdentity::Legacy),
+        }
+    }
+
+    /// 兼容旧调用：只返回可见的 space_id。
+    pub fn peek_space_id(path: &std::path::Path) -> Result<Option<String>> {
+        match Self::inspect_space_identity(path)? {
+            SpaceIdentity::Known(id) => Ok(Some(id)),
+            _ => Ok(None),
+        }
     }
 
     pub fn data_space_id(&self) -> Result<String> {
@@ -216,12 +340,40 @@ impl Database {
     }
 
     /// 显式把当前库重置为新的数据空间身份（只由用户确认的“克隆库生成新身份”调用）。
+    ///
+    /// 同一事务内迁移所有带空间身份的本地记录，保留 unknown 活跃阻塞、幂等键与
+    /// 操作链；存在进行中的发布/同步作业时拒绝，避免在途结果提交到错误空间。
     pub(crate) fn reset_data_space_identity(&self, new_space_id: &str) -> Result<()> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        let in_flight: i64 = tx.query_row(
+            "SELECT (SELECT COUNT(*) FROM publish_outbox WHERE state IN ('pending','sending'))
+                  + (SELECT COUNT(*) FROM sync_jobs WHERE state = 'running')",
+            [],
+            |row| row.get(0),
+        )?;
+        if in_flight > 0 {
+            return Err(TodoError::Conflict(
+                "存在进行中的发布或同步作业，拒绝重置数据空间身份；请等待作业停稳后重试".into(),
+            ));
+        }
+        tx.execute(
             "INSERT INTO data_space_meta (key, value) VALUES ('space_id', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![new_space_id],
         )?;
+        tx.execute(
+            "UPDATE publish_outbox SET space_id = ?1 WHERE space_id <> ?1",
+            params![new_space_id],
+        )?;
+        tx.execute(
+            "UPDATE idempotency_keys SET space_id = ?1 WHERE space_id <> ?1",
+            params![new_space_id],
+        )?;
+        tx.execute(
+            "UPDATE sync_jobs SET data_space_id = ?1",
+            params![new_space_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -606,6 +758,7 @@ impl Database {
             "UPDATE remote_links SET raw_status = ?1, remote_state = ?2, availability = ?3,
                     web_url = COALESCE(?4, web_url),
                     local_task_id = COALESCE(local_task_id, ?5),
+                    last_rechecked_at = ?6, last_error = NULL,
                     updated_at = ?6
              WHERE id = ?7",
             params![
@@ -617,6 +770,19 @@ impl Database {
                 now_rfc3339(),
                 link_id
             ],
+        )?;
+        Ok(())
+    }
+
+    /// 本轮已在页面看到该链接（即使远端内容未变），避免同一轮再做一次 GET。
+    fn touch_link_observed(&self, link_id: &str) -> Result<()> {
+        let now = now_rfc3339();
+        self.conn.execute(
+            "UPDATE remote_links SET last_rechecked_at = ?1, updated_at = ?1,
+                    availability = CASE WHEN availability = 'inaccessible' THEN 'active' ELSE availability END,
+                    last_error = NULL
+             WHERE id = ?2",
+            params![now, link_id],
         )?;
         Ok(())
     }
@@ -864,6 +1030,7 @@ impl Database {
                             state.as_str(),
                             &now,
                         )?;
+                        self.touch_link_observed(&link_id)?;
                         return Ok(ImportOutcome::Unchanged);
                     }
                     self.update_task_from_remote(&task, remote, status, &now, &tz, warnings)?;
@@ -909,6 +1076,9 @@ impl Database {
                         state.as_str(),
                         &now,
                     )?;
+                    if !snapshot_changed {
+                        self.touch_link_observed(&link_id)?;
+                    }
                     Ok(if snapshot_changed {
                         ImportOutcome::SnapshotOnly
                     } else {
@@ -927,6 +1097,7 @@ impl Database {
                             state.as_str(),
                             &now,
                         )?;
+                        self.touch_link_observed(&link_id)?;
                         return Ok(ImportOutcome::Unchanged);
                     }
                     let project_id = self.get_default_project_id()?;
@@ -979,6 +1150,9 @@ impl Database {
                         state.as_str(),
                         &now,
                     )?;
+                    if !snapshot_changed {
+                        self.touch_link_observed(&link_id)?;
+                    }
                     Ok(if snapshot_changed {
                         ImportOutcome::SnapshotOnly
                     } else {
@@ -1016,7 +1190,8 @@ impl Database {
                 }
                 self.conn.execute(
                     "UPDATE remote_links SET local_task_id = ?1, raw_status = ?2, remote_state = ?3,
-                            availability = 'active', web_url = ?4, updated_at = ?5 WHERE id = ?6",
+                            availability = 'active', web_url = ?4, last_rechecked_at = ?5,
+                            last_error = NULL, updated_at = ?5 WHERE id = ?6",
                     params![task_id, remote.status, state.as_str(), web_url, now, row.id],
                 )?;
                 row.id
@@ -1025,8 +1200,8 @@ impl Database {
                 let id = Uuid::new_v4().to_string();
                 self.conn.execute(
                     "INSERT INTO remote_links
-                     (id, local_task_id, site_id, object_type, remote_id, raw_status, remote_state, availability, web_url, ignored_at, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, 'task', ?4, ?5, ?6, 'active', ?7, NULL, ?8, ?8)",
+                     (id, local_task_id, site_id, object_type, remote_id, raw_status, remote_state, availability, web_url, ignored_at, last_rechecked_at, last_error, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'task', ?4, ?5, ?6, 'active', ?7, NULL, ?8, NULL, ?8, ?8)",
                     params![
                         id,
                         task_id,
@@ -1059,20 +1234,68 @@ impl Database {
         )?)
     }
 
-    /// 当前站点所有仍然有本地任务（含软删除）的远端 ID，用于每轮按 ID 重核。
+    /// 待按 ID 重核的已映射对象，按“最久未被观察”优先，最多 `limit` 条。
     /// tombstone（本地永久清理）不在其中，避免复活。
-    pub(crate) fn list_mapped_remote_ids(&self, site_id: &str) -> Result<Vec<String>> {
+    pub(crate) fn list_recheck_candidates(
+        &self,
+        site_id: &str,
+        observed_before: &str,
+        limit: u32,
+    ) -> Result<Vec<(String, String)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT remote_id FROM remote_links
+            "SELECT id, remote_id FROM remote_links
              WHERE site_id = ?1 AND local_task_id IS NOT NULL AND availability != 'ignored'
-             ORDER BY updated_at DESC",
+               AND (last_rechecked_at IS NULL OR last_rechecked_at < ?2)
+             ORDER BY last_rechecked_at ASC, updated_at ASC, id ASC
+             LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![site_id], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map(
+            params![site_id, observed_before, limit.max(0) as i64],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    pub(crate) fn count_recheck_candidates(
+        &self,
+        site_id: &str,
+        observed_before: &str,
+    ) -> Result<u64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM remote_links
+             WHERE site_id = ?1 AND local_task_id IS NOT NULL AND availability != 'ignored'
+               AND (last_rechecked_at IS NULL OR last_rechecked_at < ?2)",
+            params![site_id, observed_before],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// 记录一次重核尝试（无论成功或失败），用于公平轮转。
+    pub(crate) fn mark_link_rechecked(&self, link_id: &str) -> Result<()> {
+        let now = now_rfc3339();
+        self.conn.execute(
+            "UPDATE remote_links SET last_rechecked_at = ?1, updated_at = ?1,
+                    availability = CASE WHEN availability = 'inaccessible' THEN 'active' ELSE availability END,
+                    last_error = NULL
+             WHERE id = ?2",
+            params![now, link_id],
+        )?;
+        Ok(())
+    }
+
+    /// 权限/不可访问：标记 link inaccessible，保留本地内容，不认作删除。
+    pub(crate) fn mark_link_inaccessible(&self, link_id: &str, error: &str) -> Result<()> {
+        let now = now_rfc3339();
+        self.conn.execute(
+            "UPDATE remote_links SET availability = 'inaccessible', last_error = ?1,
+                    last_rechecked_at = ?2, updated_at = ?2 WHERE id = ?3",
+            params![error, now, link_id],
+        )?;
+        Ok(())
     }
 
     // ---------- 同步检查点与作业 ----------
@@ -1157,12 +1380,15 @@ impl Database {
         skipped: u64,
         snapshot_updates: u64,
         warnings: &[String],
+        recheck_checked: u64,
+        recheck_pending: u64,
     ) -> Result<()> {
         let warnings_json = serde_json::to_string(warnings).unwrap_or_else(|_| "[]".into());
         self.conn.execute(
             "UPDATE sync_jobs SET pages_done = ?1, pages_total = ?2, tasks_seen = ?3,
                     tasks_created = ?4, tasks_updated = ?5, tasks_skipped = ?6,
-                    snapshot_updates = ?7, warnings_json = ?8 WHERE id = ?9",
+                    snapshot_updates = ?7, warnings_json = ?8,
+                    recheck_checked = ?9, recheck_pending = ?10 WHERE id = ?11",
             params![
                 pages_done,
                 pages_total.map(|v| v as i64),
@@ -1172,6 +1398,8 @@ impl Database {
                 skipped as i64,
                 snapshot_updates as i64,
                 warnings_json,
+                recheck_checked as i64,
+                recheck_pending as i64,
                 job_id
             ],
         )?;
@@ -1217,6 +1445,8 @@ impl Database {
                     'tasks_updated', tasks_updated, 'tasks_skipped', tasks_skipped,
                     'snapshot_updates', snapshot_updates,
                     'warnings', json(COALESCE(warnings_json, '[]')),
+                    'recheck_checked', recheck_checked,
+                    'recheck_pending', recheck_pending,
                     'complete', CASE WHEN complete = 1 THEN json('true') ELSE json('false') END,
                     'last_error', last_error,
                     'data_space_id', data_space_id, 'generation', generation,

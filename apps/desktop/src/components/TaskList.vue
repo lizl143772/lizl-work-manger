@@ -77,9 +77,15 @@ watch(() => projectStore.currentViewId, () => {
   }
 });
 
+/** 远端取消/关闭取消/未知终结的任务不进入默认完成口径 */
+const isRemoteTerminalCancelled = (t: { remote?: { remote_state: string } | null }) =>
+  ['cancelled', 'closed_cancel', 'unknown'].includes(t.remote?.remote_state ?? '');
+
 const todoCount = computed(() => taskStore.tasks.filter(t => t.status === 'todo').length);
 const inProgressCount = computed(() => taskStore.tasks.filter(t => t.status === 'in_progress').length);
-const completedCount = computed(() => taskStore.tasks.filter(t => t.status === 'completed').length);
+const completedCount = computed(
+  () => taskStore.tasks.filter(t => t.status === 'completed' && !isRemoteTerminalCancelled(t)).length
+);
 
 const tabs = computed(() => {
   const base = [
@@ -97,7 +103,9 @@ const tabs = computed(() => {
 const filteredTasks = computed(() => {
   if (activeTab.value === 'todo') return taskStore.tasks.filter(t => t.status === 'todo');
   if (activeTab.value === 'in_progress') return taskStore.tasks.filter(t => t.status === 'in_progress');
-  if (activeTab.value === 'completed') return taskStore.tasks.filter(t => t.status === 'completed');
+  if (activeTab.value === 'completed') {
+    return taskStore.tasks.filter(t => t.status === 'completed' && !isRemoteTerminalCancelled(t));
+  }
   return taskStore.tasks;
 });
 

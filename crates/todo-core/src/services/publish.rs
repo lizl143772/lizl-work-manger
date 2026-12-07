@@ -541,6 +541,11 @@ pub(crate) fn bind_remote_task_impl(
 ) -> ServiceResult<BindRemoteTaskResult> {
     let (snap, site, task) = {
         let guard = service.state_lock();
+        WorkManagerService::check_binding_locked(
+            &guard,
+            input.data_space_id.as_deref(),
+            input.expected_generation,
+        )?;
         let snap = guard.snapshot();
         let site = guard.db.get_site(&input.site_id)?;
         let task = guard.db.get_task(&input.task_id)?;

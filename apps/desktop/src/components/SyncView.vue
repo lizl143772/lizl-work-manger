@@ -211,6 +211,8 @@ async function openRemote(url: string | null) {
             · 看到 {{ status.last_outcome.tasks_seen }}
             · 新增 {{ status.last_outcome.tasks_created }}
             · 更新 {{ status.last_outcome.tasks_updated }}
+            · 快照 {{ status.last_outcome.snapshot_updates }}
+            · 重核 {{ status.last_outcome.recheck_checked }}<span v-if="status.last_outcome.recheck_pending">（待 {{ status.last_outcome.recheck_pending }}）</span>
             · 跳过 {{ status.last_outcome.tasks_skipped }}
           </p>
           <p v-if="status.last_outcome.last_error" class="mt-1 text-rose-600">{{ status.last_outcome.last_error }}</p>

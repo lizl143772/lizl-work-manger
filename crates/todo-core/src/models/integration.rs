@@ -120,6 +120,12 @@ pub struct SyncOutcome {
     /// 时间解析等问题；不会静默忽略。
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// 本轮按 ID 重核的已映射对象数。
+    #[serde(default)]
+    pub recheck_checked: u64,
+    /// 因预算未在本轮重核、将在后续轮次轮转覆盖的已映射对象数。
+    #[serde(default)]
+    pub recheck_pending: u64,
     pub complete: bool,
     pub last_error: Option<String>,
     pub started_at: String,

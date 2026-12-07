@@ -13,7 +13,7 @@ use todo_core::models::integration::{
     RemoteTaskData, ResolveUnknownOperationInput, SyncInput,
 };
 use todo_core::models::task::{TaskQuery, TaskUpdateInput};
-use todo_core::{WorkManagerService, ZenTaoAdapter};
+use todo_core::{AdapterError, WorkManagerService, ZenTaoAdapter};
 
 fn temp_db(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("wm-core-test-{}-{}", tag, uuid::Uuid::new_v4()));
@@ -1028,8 +1028,11 @@ fn clone_database_identity_is_detected_and_requires_explicit_reset() {
     copy_db_with_sidecars(&db1, &db2);
 
     let service =
-        WorkManagerService::open_with_registry(&db1, adapter.clone(), Some(registry.clone()))
-            .unwrap();
+        match WorkManagerService::open_with_registry(&db1, adapter.clone(), Some(registry.clone()))
+        {
+            Ok(s) => s,
+            Err(e) => panic!("重新打开原库失败: {:?}", e),
+        };
     let err = service
         .switch_db_with_options(&db2, false)
         .expect_err("克隆库必须被拒绝");
@@ -1044,15 +1047,24 @@ fn clone_database_identity_is_detected_and_requires_explicit_reset() {
         "原库身份不能被自动修改"
     );
 
-    // 以克隆库启动：能识别并提示；用户确认后可生成新身份。
+    // 以克隆库启动：默认拒绝且不打开/改写；只有显式允许才迁移并生成新身份。
     let db3 = dir.join("c.db");
     copy_db_with_sidecars(&db1, &db3);
+    let err =
+        match WorkManagerService::open_with_registry(&db3, adapter.clone(), Some(registry.clone()))
+        {
+            Ok(_) => panic!("启动克隆库必须被拒绝"),
+            Err(e) => e,
+        };
+    assert_eq!(err.code, "CLONE_DATA_SPACE");
     let service3 =
-        WorkManagerService::open_with_registry(&db3, adapter, Some(registry.clone())).unwrap();
-    assert!(service3.clone_warning().is_some(), "启动时应识别克隆库");
-    let new_identity = service3.regenerate_current_space_identity().unwrap();
-    assert_ne!(new_identity.space_id, original_space);
-    assert!(service3.clone_warning().is_none());
+        WorkManagerService::open_with_registry_options(&db3, adapter, Some(registry.clone()), true)
+            .unwrap();
+    assert_ne!(
+        service3.space_identity().0,
+        original_space,
+        "显式允许应为克隆库生成新身份"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1337,6 +1349,770 @@ fn probe_cli_is_local_only_and_probe_site_updates_one_site() {
     let s2 = after_site.sites.iter().find(|s| s.id == site2.id).unwrap();
     assert!(s1.cli_version.is_some(), "只应更新被测试站点");
     assert!(s2.cli_version.is_none(), "不得覆盖其他站点");
+
+    cleanup(&db);
+}
+
+fn sidecars(path: &PathBuf) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for suffix in ["-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{}", path.to_string_lossy(), suffix));
+        if let Ok(bytes) = std::fs::read(&p) {
+            out.push((suffix.to_string(), bytes));
+        }
+    }
+    out
+}
+
+#[test]
+fn clone_rejection_is_read_only_before_migration_and_recovery() {
+    let dir = std::env::temp_dir().join(format!("wm-clone-ro-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("source.db");
+    let clone = dir.join("clone.db");
+    let other = dir.join("other.db");
+    let registry = dir.join("space-registry.json");
+    let adapter = Arc::new(FakeAdapter::new(vec![])) as Arc<dyn ZenTaoAdapter>;
+
+    // 构造一个带 sending outbox 与 running sync_job 的源库，再降级为 v10 备份形态。
+    let source_space = {
+        let service = WorkManagerService::open(&source, adapter.clone()).unwrap();
+        let site = service
+            .create_site(IntegrationSiteInput {
+                timezone: None,
+                name: "源站点".into(),
+                base_url: "http://source.local".into(),
+                profile_ref: None,
+                account: Some("alice".into()),
+                display_name: None,
+                execution_ids: vec![1],
+                history_days: Some(90),
+                interval_minutes: Some(5),
+                enabled: Some(true),
+            })
+            .unwrap();
+        let scope = service.integration_config().unwrap().scopes[0].clone();
+        let task = service
+            .create_task(
+                todo_core::CreateTaskInput {
+                    title: "备份中的任务".into(),
+                    project_id: None,
+                    description: None,
+                    priority: None,
+                    parent_id: None,
+                },
+                None,
+            )
+            .unwrap();
+        let (space_id, _) = service.space_identity();
+        service
+            .with_db(|db| {
+                db.insert_outbox(
+                    "op-sending",
+                    &space_id,
+                    &task.id,
+                    &site.id,
+                    Some(&scope.id),
+                    "backup-key",
+                    "hash",
+                    "{}",
+                    Some(task.revision),
+                    None,
+                )
+            })
+            .unwrap();
+        service
+            .with_db(|db| db.update_outbox("op-sending", "sending", 1, None, None, None))
+            .unwrap();
+        service
+            .with_db(|db| db.create_sync_job(&scope, "full", &space_id, 1))
+            .unwrap();
+        space_id
+    };
+
+    {
+        let conn = rusqlite::Connection::open(&source).unwrap();
+        conn.execute_batch(
+            "
+            ALTER TABLE integration_sites DROP COLUMN timezone;
+            ALTER TABLE operations DROP COLUMN resolved_at;
+            ALTER TABLE operations DROP COLUMN resolved_by;
+            ALTER TABLE operations DROP COLUMN resolution_reason;
+            ALTER TABLE operations DROP COLUMN supersedes_operation_id;
+            ALTER TABLE publish_outbox DROP COLUMN resolved_at;
+            ALTER TABLE publish_outbox DROP COLUMN resolved_by;
+            ALTER TABLE publish_outbox DROP COLUMN resolution_reason;
+            ALTER TABLE publish_outbox DROP COLUMN supersedes_operation_id;
+            ALTER TABLE sync_jobs DROP COLUMN snapshot_updates;
+            ALTER TABLE sync_jobs DROP COLUMN warnings_json;
+            ALTER TABLE sync_jobs DROP COLUMN recheck_checked;
+            ALTER TABLE sync_jobs DROP COLUMN recheck_pending;
+            ALTER TABLE remote_links DROP COLUMN last_rechecked_at;
+            ALTER TABLE remote_links DROP COLUMN last_error;
+            DELETE FROM schema_migrations WHERE version >= 11;
+            ",
+        )
+        .unwrap();
+        let _: (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+    }
+    for suffix in ["-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{}", source.to_string_lossy(), suffix));
+        if p.metadata().map(|m| m.len() == 0).unwrap_or(false) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    copy_db_with_sidecars(&source, &clone);
+    let registry_value = serde_json::json!({
+        "spaces": { source_space.clone(): [source.to_string_lossy()] }
+    });
+    std::fs::write(&registry, registry_value.to_string()).unwrap();
+
+    let before_bytes = std::fs::read(&clone).unwrap();
+    let before_sidecars = sidecars(&clone);
+
+    let assert_unchanged = |label: &str| {
+        assert_eq!(
+            std::fs::read(&clone).unwrap(),
+            before_bytes,
+            "{label}：克隆库字节必须不变"
+        );
+        assert_eq!(
+            sidecars(&clone),
+            before_sidecars,
+            "{label}：不得新增/改写 -wal/-shm"
+        );
+        let conn = rusqlite::Connection::open(&clone).unwrap();
+        let version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 10, "{label}：schema 不得被迁移到 v11/v12");
+        let outbox: String = conn
+            .query_row(
+                "SELECT state FROM publish_outbox WHERE operation_id = 'op-sending'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(outbox, "sending", "{label}：sending 记录不得被改写");
+        let job: String = conn
+            .query_row("SELECT state FROM sync_jobs LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(job, "running", "{label}：running 记录不得被改写");
+    };
+
+    // 真实启动入口：克隆库默认拒绝，且在 Database::new 之前完成。
+    let err = match WorkManagerService::open_with_registry(
+        &clone,
+        adapter.clone(),
+        Some(registry.clone()),
+    ) {
+        Ok(_) => panic!("启动克隆库必须被拒绝"),
+        Err(e) => e,
+    };
+    assert_eq!(err.code, "CLONE_DATA_SPACE", "{}", err.message);
+    assert_unchanged("启动拒绝");
+
+    // 真实切库入口：先打开另一个正常库，再尝试切到克隆库。
+    let other_service =
+        WorkManagerService::open_with_registry(&other, adapter.clone(), Some(registry.clone()))
+            .unwrap();
+    let err = other_service
+        .switch_db_with_options(&clone, false)
+        .expect_err("切库到克隆库必须被拒绝");
+    assert_eq!(err.code, "CLONE_DATA_SPACE", "{}", err.message);
+    assert_unchanged("切库拒绝");
+    drop(other_service);
+
+    // 显式允许才可迁移；但 sending/running 在途记录使身份重置被拒绝。
+    let err = match WorkManagerService::open_with_registry_options(
+        &clone,
+        adapter,
+        Some(registry.clone()),
+        true,
+    ) {
+        Ok(_) => panic!("存在在途作业时身份重置必须被拒绝"),
+        Err(e) => e,
+    };
+    assert_eq!(err.code, "CONFLICT", "{}", err.message);
+    assert!(
+        err.message.contains("进行中"),
+        "应明确拒绝直到作业停稳: {}",
+        err.message
+    );
+    let conn = rusqlite::Connection::open(&clone).unwrap();
+    let outbox: String = conn
+        .query_row(
+            "SELECT state FROM publish_outbox WHERE operation_id = 'op-sending'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(outbox, "sending", "显式允许但仍不得恢复/改写 sending");
+    let job: String = conn
+        .query_row("SELECT state FROM sync_jobs LIMIT 1", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(job, "running", "显式允许但仍不得恢复/改写 running");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clone_identity_reset_migrates_space_refs_and_keeps_unknown_blocking() {
+    let dir = std::env::temp_dir().join(format!("wm-clone-id-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("source.db");
+    let clone = dir.join("clone.db");
+    let registry = dir.join("space-registry.json");
+    let fake = Arc::new(FakeAdapter::new(vec![]));
+    let adapter = fake.clone() as Arc<dyn ZenTaoAdapter>;
+
+    let (old_space, task_id, task_revision, preview, unknown, idem_task_id, scope_id) = {
+        let service = WorkManagerService::open_with_registry(
+            &source,
+            adapter.clone(),
+            Some(registry.clone()),
+        )
+        .unwrap();
+        let site = service
+            .create_site(IntegrationSiteInput {
+                timezone: None,
+                name: "克隆身份".into(),
+                base_url: "http://clone.local".into(),
+                profile_ref: None,
+                account: Some("alice".into()),
+                display_name: None,
+                execution_ids: vec![1],
+                history_days: Some(90),
+                interval_minutes: Some(5),
+                enabled: Some(true),
+            })
+            .unwrap();
+        let scope = service.integration_config().unwrap().scopes[0].clone();
+        let task = service
+            .create_task(
+                todo_core::CreateTaskInput {
+                    title: "克隆中的 unknown".into(),
+                    project_id: None,
+                    description: None,
+                    priority: None,
+                    parent_id: None,
+                },
+                None,
+            )
+            .unwrap();
+        let preview = service
+            .prepare_publish(PreparePublishInput {
+                task_id: task.id.clone(),
+                site_id: site.id,
+                execution_id: 1,
+                fields: PublishFields {
+                    task_type: Some("devel".into()),
+                    ..Default::default()
+                },
+                expected_revision: Some(task.revision),
+            })
+            .unwrap();
+        fake.set_create_mode(FakeCreateMode::Ambiguous);
+        let unknown = service
+            .publish_task(PublishInput {
+                preview_id: preview.preview_id.clone(),
+                preview_hash: preview.preview_hash.clone(),
+                idempotency_key: "unknown-clone-key".into(),
+                data_space_id: None,
+                expected_generation: None,
+            })
+            .unwrap();
+        assert_eq!(unknown.status, "unknown");
+        let idem_task = service
+            .create_task(
+                todo_core::CreateTaskInput {
+                    title: "幂等键任务".into(),
+                    project_id: None,
+                    description: None,
+                    priority: None,
+                    parent_id: None,
+                },
+                Some("local-idem-key".into()),
+            )
+            .unwrap();
+        let (space_id, _) = service.space_identity();
+        let job_id = service
+            .with_db(|db| db.create_sync_job(&scope, "full", &space_id, 1))
+            .unwrap();
+        service
+            .with_db(|db| db.finish_sync_job(&job_id, "succeeded", true, None))
+            .unwrap();
+        (
+            space_id,
+            task.id,
+            task.revision,
+            preview,
+            unknown,
+            idem_task.id,
+            scope.id,
+        )
+    };
+
+    copy_db_with_sidecars(&source, &clone);
+    let service = WorkManagerService::open_with_registry_options(
+        &clone,
+        adapter.clone(),
+        Some(registry.clone()),
+        true,
+    )
+    .unwrap();
+    let (new_space, _) = service.space_identity();
+    assert_ne!(new_space, old_space);
+
+    // 所有本地空间引用必须随新身份迁移。
+    {
+        let conn = rusqlite::Connection::open(&clone).unwrap();
+        let outbox_space: String = conn
+            .query_row(
+                "SELECT space_id FROM publish_outbox WHERE operation_id = ?1",
+                [unknown.operation_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(outbox_space, new_space, "publish_outbox 必须迁移");
+        let idem_space: String = conn
+            .query_row(
+                "SELECT space_id FROM idempotency_keys WHERE key = 'local-idem-key'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(idem_space, new_space, "idempotency_keys 必须迁移");
+        let job_space: String = conn
+            .query_row(
+                "SELECT data_space_id FROM sync_jobs WHERE scope_id = ?1 LIMIT 1",
+                [scope_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(job_space, new_space, "sync_jobs 必须迁移");
+    }
+
+    // 旧 unknown 仍阻塞同任务发布，不能通过新身份重发绕过。
+    let conflict = service.prepare_publish(PreparePublishInput {
+        task_id: task_id.clone(),
+        site_id: service.integration_config().unwrap().sites[0].id.clone(),
+        execution_id: 1,
+        fields: PublishFields {
+            task_type: Some("devel".into()),
+            ..Default::default()
+        },
+        expected_revision: Some(task_revision),
+    });
+    assert_eq!(conflict.unwrap_err().code, "CONFLICT");
+    let republish_without_resolve = service.publish_task(PublishInput {
+        preview_id: preview.preview_id.clone(),
+        preview_hash: preview.preview_hash.clone(),
+        idempotency_key: "new-key-after-clone".into(),
+        data_space_id: Some(new_space.clone()),
+        expected_generation: Some(service.space_identity().1),
+    });
+    assert_eq!(
+        republish_without_resolve.unwrap_err().code,
+        "CONFLICT",
+        "新身份不能绕过原 unknown"
+    );
+
+    // 幂等键随身份迁移后仍返回原任务。
+    let idem_replay = service
+        .create_task(
+            todo_core::CreateTaskInput {
+                title: "幂等键任务".into(),
+                project_id: None,
+                description: None,
+                priority: None,
+                parent_id: None,
+            },
+            Some("local-idem-key".into()),
+        )
+        .unwrap();
+    assert_eq!(idem_replay.id, idem_task_id);
+
+    // 旧操作审计仍可追溯；解除后才允许重新发布。
+    let op = service
+        .get_operation(&unknown.operation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.status, "unknown");
+    let (space_now, generation_now) = service.space_identity();
+    service
+        .resolve_unknown_operation(ResolveUnknownOperationInput {
+            operation_id: unknown.operation_id.clone(),
+            data_space_id: Some(space_now),
+            expected_generation: Some(generation_now),
+            expected_revision: Some(service.get_task_full(&task_id).unwrap().revision),
+            confirmed_not_created: true,
+            reason: "克隆身份迁移后核查确认未创建".into(),
+            actor: Some("test".into()),
+        })
+        .unwrap();
+    fake.set_create_mode(FakeCreateMode::Success);
+    let preview2 = service
+        .prepare_publish(PreparePublishInput {
+            task_id: task_id.clone(),
+            site_id: service.integration_config().unwrap().sites[0].id.clone(),
+            execution_id: 1,
+            fields: PublishFields {
+                task_type: Some("devel".into()),
+                ..Default::default()
+            },
+            expected_revision: Some(service.get_task_full(&task_id).unwrap().revision),
+        })
+        .unwrap();
+    let republished = service
+        .publish_task(PublishInput {
+            preview_id: preview2.preview_id,
+            preview_hash: preview2.preview_hash,
+            idempotency_key: "after-resolve-key".into(),
+            data_space_id: None,
+            expected_generation: None,
+        })
+        .unwrap();
+    assert_eq!(republished.status, "succeeded");
+    let new_op = service
+        .get_operation(&republished.operation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        new_op.supersedes_operation_id.as_deref(),
+        Some(unknown.operation_id.as_str())
+    );
+    let old_op = service
+        .get_operation(&unknown.operation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(old_op.status, "resolved");
+    assert_eq!(
+        old_op.resolution_reason.as_deref(),
+        Some("克隆身份迁移后核查确认未创建")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancelled_terminal_states_are_excluded_from_completion_aggregates() {
+    let mut t100 = remote_task("100", "doing");
+    t100.execution_id = Some(1);
+    let mut t101 = remote_task("101", "doing");
+    t101.execution_id = Some(1);
+    let mut t102 = remote_task("102", "doing");
+    t102.execution_id = Some(1);
+    let adapter = FakeAdapter::new(vec![FakePage {
+        items: vec![t100.clone(), t101.clone(), t102.clone()],
+        total: Some(3),
+        has_more: false,
+    }]);
+    adapter.insert_remote_task(t100.clone());
+    adapter.insert_remote_task(t101.clone());
+    adapter.insert_remote_task(t102.clone());
+    let (service, adapter, db) = service_with(adapter, "completion-visibility");
+    let site_id = configure_site(&service);
+    let sync = || {
+        service
+            .sync_now(SyncInput {
+                data_space_id: None,
+                expected_generation: None,
+                site_id: Some(site_id.clone()),
+                scope_id: None,
+                mode: Some("full".into()),
+            })
+            .unwrap();
+        service.refresh_sync_status();
+    };
+
+    // 纯本地完成不受远端取消口径影响。
+    let local = service
+        .create_task(
+            todo_core::CreateTaskInput {
+                title: "纯本地完成".into(),
+                project_id: None,
+                description: None,
+                priority: None,
+                parent_id: None,
+            },
+            None,
+        )
+        .unwrap();
+    service
+        .update_task_status(&local.id, todo_core::TaskStatus::Completed)
+        .unwrap();
+
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let assert_completed = |expected: u64, label: &str| {
+        let stats = service.get_task_stats().unwrap();
+        assert_eq!(stats.completed, expected, "stats: {label}");
+        let counts = service.get_task_counts().unwrap();
+        assert_eq!(counts.completed, expected, "counts: {label}");
+        let completed_page = service
+            .list_tasks(TaskQuery {
+                statuses: Some(vec![todo_core::TaskStatus::Completed]),
+                page: Some(1),
+                page_size: Some(200),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(completed_page.total, expected, "completed list: {label}");
+        let activity = service.get_daily_activity(&today, &today).unwrap();
+        let day = activity.first().map(|d| d.completed_count).unwrap_or(0);
+        assert_eq!(day, expected, "calendar: {label}");
+    };
+
+    sync();
+    assert_completed(1, "仅纯本地完成");
+
+    // doing → done：远端 done 正常计入。
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut done100 = remote_task("100", "done");
+    done100.execution_id = Some(1);
+    done100.finished_date = Some(now.clone());
+    let mut done101 = remote_task("101", "done");
+    done101.execution_id = Some(1);
+    done101.finished_date = Some(now.clone());
+    let mut done102 = remote_task("102", "done");
+    done102.execution_id = Some(1);
+    done102.finished_date = Some(now.clone());
+    adapter.set_pages(vec![FakePage {
+        items: vec![done100.clone(), done101.clone(), done102.clone()],
+        total: Some(3),
+        has_more: false,
+    }]);
+    adapter.insert_remote_task(done100.clone());
+    adapter.insert_remote_task(done101.clone());
+    adapter.insert_remote_task(done102.clone());
+    sync();
+    assert_completed(4, "纯本地 + 3 条远端 done");
+
+    // done → cancel / closed-cancel / 未知终结：本地记录保留，但默认完成口径排除。
+    let mut cancel100 = remote_task("100", "cancel");
+    cancel100.execution_id = Some(1);
+    cancel100.assigned_to = Some("bob".into());
+    let mut closed_cancel101 = remote_task("101", "closed");
+    closed_cancel101.execution_id = Some(1);
+    closed_cancel101.closed_reason = Some("cancel".into());
+    let mut unknown102 = remote_task("102", "closed");
+    unknown102.execution_id = Some(1);
+    unknown102.closed_reason = Some("weird-reason".into());
+    adapter.set_pages(vec![FakePage {
+        items: vec![
+            cancel100.clone(),
+            closed_cancel101.clone(),
+            unknown102.clone(),
+        ],
+        total: Some(3),
+        has_more: false,
+    }]);
+    adapter.insert_remote_task(cancel100);
+    adapter.insert_remote_task(closed_cancel101);
+    adapter.insert_remote_task(unknown102);
+    sync();
+    assert_completed(1, "取消/关闭取消/未知终结均排除");
+
+    // 本地任务与原始完成时间仍保留（审计），只是不进入默认聚合。
+    let survivors = all_tasks(&service);
+    for id in ["100", "101", "102"] {
+        let task = survivors
+            .iter()
+            .find(|t| t.remote.as_ref().map(|r| r.remote_id.as_str()) == Some(id))
+            .unwrap();
+        assert_eq!(task.status, todo_core::TaskStatus::Completed);
+        assert!(task.completed_at.is_some(), "原始完成时间应保留");
+    }
+
+    // 远端再次 done：恢复正常计入。
+    adapter.set_pages(vec![FakePage {
+        items: vec![done100],
+        total: Some(1),
+        has_more: false,
+    }]);
+    sync();
+    assert_completed(2, "恢复 done 后重新计入");
+
+    cleanup(&db);
+}
+
+fn run_sync_for(service: &WorkManagerService, site_id: &str) -> todo_core::SyncOutcome {
+    service
+        .sync_now(SyncInput {
+            data_space_id: None,
+            expected_generation: None,
+            site_id: Some(site_id.to_string()),
+            scope_id: None,
+            mode: Some("full".into()),
+        })
+        .unwrap()
+}
+
+#[test]
+fn recheck_budget_rotates_fairly_and_survives_restart() {
+    let mut doing = Vec::new();
+    let adapter = FakeAdapter::new(vec![]);
+    for i in 0..5 {
+        let id = format!("20{}", i);
+        let mut task = remote_task(&id, "doing");
+        task.execution_id = Some(1);
+        adapter.insert_remote_task(task.clone());
+        doing.push(task);
+    }
+    adapter.set_pages(vec![FakePage {
+        items: doing,
+        total: Some(5),
+        has_more: false,
+    }]);
+    let (service, adapter, db) = service_with(adapter, "recheck-rotation");
+    let site_id = configure_site(&service);
+    let initial = run_sync_for(&service, &site_id);
+    assert_eq!(
+        initial.recheck_checked, 0,
+        "页面本轮已观察的对象不应再次 GET"
+    );
+    assert_eq!(initial.recheck_pending, 0);
+    assert_eq!(
+        all_tasks(&service)
+            .iter()
+            .filter(|t| t.status == todo_core::TaskStatus::Completed)
+            .count(),
+        0
+    );
+    let second_identical = run_sync_for(&service, &site_id);
+    assert_eq!(
+        second_identical.recheck_checked, 0,
+        "页面本轮已观察（即使未变化）的对象不应再次 GET"
+    );
+
+    // 全部移出执行，只能靠按 ID 重核看到 done；预算 2 迫使公平轮转。
+    let now = chrono::Utc::now().to_rfc3339();
+    for i in 0..5 {
+        let id = format!("20{}", i);
+        let mut task = remote_task(&id, "done");
+        task.execution_id = Some(1);
+        task.finished_date = Some(now.clone());
+        adapter.insert_remote_task(task);
+    }
+    adapter.set_pages(vec![FakePage {
+        items: vec![],
+        total: Some(0),
+        has_more: false,
+    }]);
+    service.set_recheck_budget(2);
+
+    let first = run_sync_for(&service, &site_id);
+    assert_eq!(first.recheck_checked, 2);
+    assert_eq!(first.recheck_pending, 3);
+    assert!(first.warnings.iter().any(|w| w.contains("剩余")));
+    assert_eq!(
+        all_tasks(&service)
+            .iter()
+            .filter(|t| t.status == todo_core::TaskStatus::Completed)
+            .count(),
+        2,
+        "第一轮只应重核预算内的 2 条"
+    );
+
+    // 重启后 last_rechecked_at 持久，继续轮转直到全部覆盖。
+    drop(service);
+    let service2 =
+        WorkManagerService::open(&db, adapter.clone() as Arc<dyn ZenTaoAdapter>).unwrap();
+    service2.set_recheck_budget(2);
+    run_sync_for(&service2, &site_id);
+    let after_second = all_tasks(&service2)
+        .iter()
+        .filter(|t| t.status == todo_core::TaskStatus::Completed)
+        .count();
+    assert!(after_second >= 4, "第二轮应覆盖下一批: {after_second}");
+    run_sync_for(&service2, &site_id);
+    let completed = all_tasks(&service2)
+        .iter()
+        .filter(|t| t.status == todo_core::TaskStatus::Completed)
+        .count();
+    assert_eq!(completed, 5, "后续轮次必须覆盖最后对象，无饥饿");
+
+    cleanup(&db);
+}
+
+#[test]
+fn recheck_permission_or_not_found_is_partial_and_marks_link_inaccessible() {
+    let mut doing = remote_task("300", "doing");
+    doing.execution_id = Some(1);
+    let adapter = FakeAdapter::new(vec![FakePage {
+        items: vec![doing.clone()],
+        total: Some(1),
+        has_more: false,
+    }]);
+    adapter.insert_remote_task(doing.clone());
+    let (service, adapter, db) = service_with(adapter, "recheck-errors");
+    let site_id = configure_site(&service);
+    run_sync_for(&service, &site_id);
+    let task_id = all_tasks(&service)[0].id.clone();
+    let successful_success = service.sync_status().last_success_at.clone();
+
+    adapter.set_pages(vec![FakePage {
+        items: vec![],
+        total: Some(0),
+        has_more: false,
+    }]);
+
+    for (code, message) in [
+        ("REMOTE_ERROR", "403 Forbidden"),
+        ("REMOTE_NOT_FOUND", "404 Not Found"),
+        ("CLI_EXIT", "HTTP 403 Forbidden"),
+    ] {
+        adapter.set_get_task_error(Some(AdapterError {
+            code: code.into(),
+            message: message.into(),
+            retryable: code == "CLI_EXIT",
+            ambiguous: false,
+        }));
+        let outcome = run_sync_for(&service, &site_id);
+        assert_eq!(outcome.state, "partial", "{code} 必须明确 partial");
+        assert!(
+            outcome.warnings.iter().any(|w| w.contains("重核")),
+            "{code}: {:?}",
+            outcome.warnings
+        );
+        let task = service.get_task_full(&task_id).unwrap();
+        assert_eq!(
+            task.remote.as_ref().unwrap().availability,
+            "inaccessible",
+            "{code} 应标记 inaccessible"
+        );
+        assert_eq!(
+            service.sync_status().last_success_at,
+            successful_success,
+            "{code} 不得推进 last_success"
+        );
+        assert_eq!(all_tasks(&service).len(), 1, "{code} 不得删除本地任务");
+    }
+
+    // 恢复可访问但内容未变时，也必须从 inaccessible 回到 active。
+    adapter.set_get_task_error(None);
+    adapter.insert_remote_task(doing);
+    let outcome = run_sync_for(&service, &site_id);
+    assert_eq!(outcome.state, "succeeded");
+    let task = service.get_task_full(&task_id).unwrap();
+    assert_eq!(task.remote.as_ref().unwrap().availability, "active");
+
+    // 恢复可访问并 done 后回到 active + completed。
+    let mut done = remote_task("300", "done");
+    done.execution_id = Some(1);
+    done.finished_date = Some(chrono::Utc::now().to_rfc3339());
+    adapter.insert_remote_task(done);
+    let outcome = run_sync_for(&service, &site_id);
+    assert_eq!(outcome.state, "succeeded");
+    let task = service.get_task_full(&task_id).unwrap();
+    assert_eq!(task.status, todo_core::TaskStatus::Completed);
+    assert_eq!(task.remote.as_ref().unwrap().availability, "active");
 
     cleanup(&db);
 }

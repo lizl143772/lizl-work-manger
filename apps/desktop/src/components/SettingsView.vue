@@ -86,9 +86,9 @@ async function applyDbPath(path: string) {
       info = await api.setDbPath(path);
     } catch (e: any) {
       // 克隆库：默认拒绝；只有用户明确确认才生成新身份。
-      if (e?.code === 'CLONE_DATA_SPACE') {
+      if (e?.code === 'CLONE_DATA_SPACE' || e?.code === 'DATA_SPACE_UNVERIFIABLE') {
         const ok = await uiStore.confirm(
-          '检测到克隆数据库',
+          e.code === 'CLONE_DATA_SPACE' ? '检测到克隆数据库' : '无法只读确认数据库身份',
           `${e.message}
 
 是否只为这个新文件生成新的数据空间身份？原库和备份不会被修改。`

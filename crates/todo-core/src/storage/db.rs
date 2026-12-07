@@ -611,6 +611,28 @@ impl Database {
             deleted_cond, TOP_LEVEL_FILTER
         );
 
+        let only_completed = query
+            .statuses
+            .as_ref()
+            .map(|s| s.len() == 1 && s[0] == TaskStatus::Completed)
+            .unwrap_or(false);
+        let has_completed_bound = query
+            .completed_from
+            .as_deref()
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+            || query
+                .completed_to
+                .as_deref()
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+        if only_completed || has_completed_bound {
+            // 默认完成口径：已映射且远端取消/关闭取消/未知终结的任务不计入完成。
+            let cond = " AND NOT EXISTS (SELECT 1 FROM remote_links rl_c WHERE rl_c.local_task_id = tasks.id AND rl_c.availability != 'ignored' AND rl_c.remote_state IN ('cancelled','closed_cancel','unknown'))";
+            sql.push_str(cond);
+            count_sql.push_str(cond);
+        }
+
         if let Some(pid) = query.project_id {
             let p = format!("'{}'", pid);
             sql.push_str(&format!(" AND project_id = {}", p));
@@ -800,7 +822,13 @@ impl Database {
         }
 
         let completed: u64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL AND status = 'completed' AND parent_id IS NULL",
+            "SELECT COUNT(*) FROM tasks
+             WHERE deleted_at IS NULL AND status = 'completed' AND parent_id IS NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM remote_links rl
+                 WHERE rl.local_task_id = tasks.id AND rl.availability != 'ignored'
+                   AND rl.remote_state IN ('cancelled','closed_cancel','unknown')
+               )",
             [],
             |row| row.get(0),
         )?;
@@ -835,6 +863,11 @@ impl Database {
                    AND parent_id IS NULL
                    AND completed_at IS NOT NULL
                    AND date(completed_at, 'localtime') BETWEEN ?1 AND ?2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM remote_links rl
+                     WHERE rl.local_task_id = tasks.id AND rl.availability != 'ignored'
+                       AND rl.remote_state IN ('cancelled','closed_cancel','unknown')
+                   )
                  UNION ALL
                  SELECT date(created_at, 'localtime') AS d,
                         'created' AS kind,
@@ -1028,7 +1061,14 @@ impl Database {
         let mut completed = 0u64;
 
         let mut stmt = self.conn.prepare(
-            "SELECT status, COUNT(*) FROM tasks WHERE deleted_at IS NULL AND parent_id IS NULL GROUP BY status",
+            "SELECT status, COUNT(*) FROM tasks
+             WHERE deleted_at IS NULL AND parent_id IS NULL
+               AND (status != 'completed' OR NOT EXISTS (
+                 SELECT 1 FROM remote_links rl
+                 WHERE rl.local_task_id = tasks.id AND rl.availability != 'ignored'
+                   AND rl.remote_state IN ('cancelled','closed_cancel','unknown')
+               ))
+             GROUP BY status",
         )?;
         let iter = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
@@ -2155,8 +2195,8 @@ mod tests {
 
         assert_eq!(
             db.schema_version().expect("schema version"),
-            11,
-            "schema 版本应升到 11（r2 追加时区/解除审计字段）"
+            12,
+            "schema 版本应升到 12（r3 追加重核轮转/诊断字段）"
         );
 
         let columns: i64 = db
@@ -2196,6 +2236,15 @@ mod tests {
             )
             .expect("outbox supersedes column");
         assert_eq!(supersedes_col, 1, "v11 应追加重发操作链列");
+        let recheck_col: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('remote_links') WHERE name = 'last_rechecked_at'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("recheck column");
+        assert_eq!(recheck_col, 1, "v12 应追加公平轮转字段");
 
         let count: u64 = db
             .conn

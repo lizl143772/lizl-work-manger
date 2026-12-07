@@ -14,7 +14,7 @@ pub mod sync;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -173,7 +173,173 @@ struct SpaceRegistry {
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let text = canonical.to_string_lossy();
+        if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+            return PathBuf::from(format!("\\\\{}", rest));
+        }
+        if let Some(rest) = text.strip_prefix("\\\\?\\") {
+            return PathBuf::from(rest);
+        }
+    }
+    canonical
+}
+
+#[derive(Clone, Debug)]
+struct TargetPlan {
+    clone: bool,
+    #[allow(dead_code)]
+    known_space: Option<String>,
+}
+
+fn load_registry_file(registry_path: Option<&Path>) -> SpaceRegistry {
+    let Some(path) = registry_path else {
+        return SpaceRegistry::default();
+    };
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_registry_file(registry_path: Option<&Path>, registry: &SpaceRegistry) {
+    let Some(path) = registry_path else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(raw) = serde_json::to_string_pretty(registry) {
+        let _ = fs::write(path, raw);
+    }
+}
+
+fn registry_conflict_at(
+    registry_path: Option<&Path>,
+    space_id: &str,
+    path: &Path,
+) -> Option<Vec<String>> {
+    let registry = load_registry_file(registry_path);
+    let current = path.to_string_lossy().to_string();
+    let others: Vec<String> = registry
+        .spaces
+        .get(space_id)?
+        .iter()
+        .filter(|p| p.as_str() != current)
+        .cloned()
+        .collect();
+    if others.is_empty() {
+        None
+    } else {
+        Some(others)
+    }
+}
+
+fn registry_id_for_path_at(registry_path: Option<&Path>, path: &Path) -> Option<String> {
+    let registry = load_registry_file(registry_path);
+    let current = path.to_string_lossy().to_string();
+    registry
+        .spaces
+        .iter()
+        .find(|(_, paths)| paths.iter().any(|p| p == &current))
+        .map(|(id, _)| id.clone())
+}
+
+fn unregister_space_path_at(registry_path: Option<&Path>, space_id: &str, path: &Path) {
+    if registry_path.is_none() {
+        return;
+    }
+    let mut registry = load_registry_file(registry_path);
+    if let Some(paths) = registry.spaces.get_mut(space_id) {
+        let current = path.to_string_lossy().to_string();
+        paths.retain(|p| p != &current);
+        if paths.is_empty() {
+            registry.spaces.remove(space_id);
+        }
+    }
+    save_registry_file(registry_path, &registry);
+}
+
+fn register_space_at(registry_path: Option<&Path>, space_id: &str, path: &Path) {
+    if registry_path.is_none() {
+        return;
+    }
+    let mut registry = load_registry_file(registry_path);
+    let entry = registry.spaces.entry(space_id.to_string()).or_default();
+    let current = path.to_string_lossy().to_string();
+    if !entry.iter().any(|p| p == &current) {
+        entry.push(current);
+    }
+    save_registry_file(registry_path, &registry);
+}
+
+/// 打开/切库前的只读身份规划。任何克隆/不可确认都在 `Database::new` 之前拒绝，
+/// 保证被拒绝的目标库及其侧车字节不变。
+fn plan_target(
+    registry_path: Option<&Path>,
+    path: &Path,
+    allow_clone_new_identity: bool,
+    current_space: Option<&str>,
+    current_path: Option<&Path>,
+) -> ServiceResult<TargetPlan> {
+    if current_path == Some(path) {
+        return Ok(TargetPlan {
+            clone: false,
+            known_space: current_space.map(|s| s.to_string()),
+        });
+    }
+    let identity = Database::inspect_space_identity(path)?;
+    let registry_id = registry_id_for_path_at(registry_path, path);
+    let candidate = match &identity {
+        crate::storage::integration::SpaceIdentity::Known(id) => Some(id.clone()),
+        crate::storage::integration::SpaceIdentity::Missing
+        | crate::storage::integration::SpaceIdentity::Legacy => registry_id,
+        crate::storage::integration::SpaceIdentity::Unverifiable(msg) => {
+            if registry_id.is_none() && !allow_clone_new_identity {
+                return Err(ServiceError::new(
+                    "DATA_SPACE_UNVERIFIABLE",
+                    format!(
+                        "无法在只读模式下确认目标数据库身份（{}）。请先备份，再在设置中明确允许生成新身份后重试；当前不会打开或修改该文件。",
+                        msg
+                    ),
+                )
+                .next("regenerate_identity"));
+            }
+            registry_id
+        }
+    };
+
+    let clone = candidate
+        .as_deref()
+        .map(|id| {
+            registry_conflict_at(registry_path, id, path).is_some() || current_space == Some(id)
+        })
+        .unwrap_or(false);
+    if clone && !allow_clone_new_identity {
+        let others = candidate
+            .as_deref()
+            .and_then(|id| registry_conflict_at(registry_path, id, path))
+            .unwrap_or_default();
+        let detail = if others.is_empty() {
+            String::new()
+        } else {
+            format!("；该身份还出现在：{}", others.join("、"))
+        };
+        return Err(ServiceError::new(
+            "CLONE_DATA_SPACE",
+            format!(
+                "检测到克隆数据库（与已知空间使用相同 space_id 但路径不同{}）。请先备份，再在设置中明确选择“生成新身份”；当前不会打开或修改该文件。",
+                detail
+            ),
+        )
+        .next("regenerate_identity"));
+    }
+    Ok(TargetPlan {
+        clone,
+        known_space: candidate,
+    })
 }
 
 pub(crate) struct DataSpace {
@@ -237,6 +403,8 @@ pub struct WorkManagerService {
     state: Mutex<DataSpace>,
     adapter: Arc<dyn ZenTaoAdapter>,
     syncing: AtomicBool,
+    /// 每轮按 ID 重核的预算；按 last_rechecked_at 公平轮转。
+    recheck_budget: AtomicU32,
     sync_status: Mutex<SyncStatus>,
     change_listener: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     mcp_config: RwLock<McpRuntimeConfig>,
@@ -244,6 +412,10 @@ pub struct WorkManagerService {
     /// 可选的跨库身份登记文件，用于检测克隆库（同一 space_id 出现在不同路径）。
     registry_path: Option<PathBuf>,
     clone_warning: Mutex<Option<String>>,
+    #[cfg(test)]
+    toctou_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    switch_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl WorkManagerService {
@@ -251,18 +423,59 @@ impl WorkManagerService {
         Self::open_with_registry(path, adapter, None)
     }
 
-    /// 打开数据库并可选加载跨库身份登记文件；检测克隆库并记录提示。
     pub fn open_with_registry<P: AsRef<Path>>(
         path: P,
         adapter: Arc<dyn ZenTaoAdapter>,
         registry_path: Option<PathBuf>,
     ) -> ServiceResult<Self> {
-        let path = path.as_ref().to_path_buf();
-        let state = Self::open_space(&path)?;
+        Self::open_with_registry_options(path, adapter, registry_path, false)
+    }
+
+    /// 打开数据库并在 `Database::new` 之前只读检查克隆/不可确认身份。
+    /// 只有 `allow_clone_new_identity=true` 才允许打开目标后迁移并重置身份。
+    pub fn open_with_registry_options<P: AsRef<Path>>(
+        path: P,
+        adapter: Arc<dyn ZenTaoAdapter>,
+        registry_path: Option<PathBuf>,
+        allow_clone_new_identity: bool,
+    ) -> ServiceResult<Self> {
+        let path = normalize_path(path.as_ref());
+        let plan = plan_target(
+            registry_path.as_deref(),
+            &path,
+            allow_clone_new_identity,
+            None,
+            None,
+        )?;
+
+        // 先打开但不恢复中断状态：克隆重置需要看到原始 sending/running。
+        let mut state = Self::open_space(&path, false)?;
+        let actual_clone =
+            registry_conflict_at(registry_path.as_deref(), &state.space_id, &path).is_some();
+        let needs_reset = plan.clone || actual_clone;
+        if needs_reset {
+            if !allow_clone_new_identity {
+                return Err(ServiceError::new(
+                    "CLONE_DATA_SPACE",
+                    "检测到克隆数据库；当前不会打开或修改该文件。请在设置中明确生成新身份。",
+                )
+                .next("regenerate_identity"));
+            }
+            let old_id = state.space_id.clone();
+            let new_id = uuid::Uuid::new_v4().to_string();
+            state.db.reset_data_space_identity(&new_id)?;
+            unregister_space_path_at(registry_path.as_deref(), &old_id, &path);
+            state.space_id = new_id;
+        }
+        // 正常启动/显式允许后恢复中断状态。
+        let _ = state.db.recover_interrupted_outbox();
+        let _ = state.db.recover_interrupted_jobs();
+
         let service = Self {
             state: Mutex::new(state),
             adapter,
             syncing: AtomicBool::new(false),
+            recheck_budget: AtomicU32::new(500),
             sync_status: Mutex::new(SyncStatus::default()),
             change_listener: Mutex::new(None),
             mcp_config: RwLock::new(McpRuntimeConfig::default()),
@@ -273,18 +486,24 @@ impl WorkManagerService {
             },
             registry_path,
             clone_warning: Mutex::new(None),
+            #[cfg(test)]
+            toctou_hook: Mutex::new(None),
+            #[cfg(test)]
+            switch_hook: Mutex::new(None),
         };
         service.init_registry();
         service.refresh_sync_status();
         Ok(service)
     }
 
-    fn open_space(path: &Path) -> ServiceResult<DataSpace> {
+    fn open_space(path: &Path, recover: bool) -> ServiceResult<DataSpace> {
         let path = normalize_path(path);
         let db = Database::new(&path)?;
-        // 打开旧库时恢复中断状态：不假装旧作业还在运行。
-        let _ = db.recover_interrupted_outbox();
-        let _ = db.recover_interrupted_jobs();
+        if recover {
+            // 打开旧库时恢复中断状态：不假装旧作业还在运行。
+            let _ = db.recover_interrupted_outbox();
+            let _ = db.recover_interrupted_jobs();
+        }
         let space_id = db.data_space_id()?;
         let generation = db.data_space_generation()?;
         let schema_version = db.schema_version()?;
@@ -352,6 +571,45 @@ impl WorkManagerService {
             data_space_id: space_id,
             generation,
         })
+    }
+
+    /// 在同一把数据空间锁内校验写绑定；调用方必须已经持有 `guard`。
+    pub(crate) fn check_binding_locked(
+        guard: &DataSpace,
+        data_space_id: Option<&str>,
+        expected_generation: Option<u64>,
+    ) -> ServiceResult<()> {
+        if data_space_id.is_none() && expected_generation.is_none() {
+            return Ok(());
+        }
+        let Some(provided_space) = data_space_id.filter(|v| !v.trim().is_empty()) else {
+            return Err(ServiceError::new(
+                "DATA_SPACE_BINDING_REQUIRED",
+                "写操作必须同时携带 data_space_id 与 expected_generation",
+            ));
+        };
+        let Some(provided_generation) = expected_generation else {
+            return Err(ServiceError::new(
+                "DATA_SPACE_BINDING_REQUIRED",
+                "写操作必须同时携带 data_space_id 与 expected_generation",
+            ));
+        };
+        if provided_space != guard.space_id || provided_generation != guard.generation {
+            return Err(ServiceError::data_space_changed(
+                "数据空间已切换或 generation 已变化，请重新读取 wm_app_info",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn set_toctou_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.toctou_hook.lock().unwrap() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub fn set_switch_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.switch_hook.lock().unwrap() = Some(hook);
     }
 
     /// 读请求可省略绑定；若提供则必须与当前一致（允许只带 data_space_id）。
@@ -423,50 +681,60 @@ impl WorkManagerService {
             (guard.space_id.clone(), guard.path.clone())
         };
 
-        let new_db = Database::new(&path)?;
-        let _ = new_db.recover_interrupted_outbox();
-        let _ = new_db.recover_interrupted_jobs();
-        let mut new_space_id = new_db.data_space_id()?;
-        let schema_version = new_db.schema_version()?;
+        // 克隆/不可确认身份必须在 Database::new 之前拒绝，保证目标库与侧车不变。
+        let plan = plan_target(
+            self.registry_path.as_deref(),
+            &path,
+            allow_clone_new_identity,
+            Some(&current_space),
+            Some(&current_path),
+        )?;
 
-        let registry_others = self.registry_conflict(&new_space_id, &path);
-        let clone =
-            (new_space_id == current_space && path != current_path) || registry_others.is_some();
-        if clone && !allow_clone_new_identity {
-            let mut detail = String::new();
-            if let Some(others) = registry_others {
-                detail = format!("；该身份还出现在：{}", others.join("、"));
+        // 先打开但不恢复中断状态：显式克隆重置需要看到原始 sending/running。
+        let mut new_state = Self::open_space(&path, false)?;
+        let actual_clone =
+            registry_conflict_at(self.registry_path.as_deref(), &new_state.space_id, &path)
+                .is_some()
+                || (new_state.space_id == current_space && path != current_path);
+        let needs_reset = plan.clone || actual_clone;
+        if needs_reset {
+            if !allow_clone_new_identity {
+                return Err(ServiceError::new(
+                    "CLONE_DATA_SPACE",
+                    "检测到克隆数据库；当前不会打开或修改该文件。请在设置中明确生成新身份。",
+                )
+                .next("regenerate_identity"));
             }
-            return Err(ServiceError::new(
-                "CLONE_DATA_SPACE",
-                format!(
-                    "检测到克隆数据库（与当前空间 {} 使用相同 space_id 但路径不同{}）。请确认后选择“生成新身份”，不会自动修改原库或备份。",
-                    new_space_id, detail
-                ),
-            )
-            .next("regenerate_identity"));
+            let old_id = new_state.space_id.clone();
+            let new_id = uuid::Uuid::new_v4().to_string();
+            new_state.db.reset_data_space_identity(&new_id)?;
+            unregister_space_path_at(self.registry_path.as_deref(), &old_id, &path);
+            new_state.space_id = new_id;
         }
-        if clone {
-            let old_identity = new_space_id.clone();
-            let new_identity = uuid::Uuid::new_v4().to_string();
-            new_db.reset_data_space_identity(&new_identity)?;
-            self.unregister_space_path(&old_identity, &path);
-            new_space_id = new_identity;
+        let _ = new_state.db.recover_interrupted_outbox();
+        let _ = new_state.db.recover_interrupted_jobs();
+
+        #[cfg(test)]
+        {
+            let hook = self.switch_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
 
         let mut guard = self.state.lock().unwrap();
         let generation = guard.generation + 1;
-        new_db.bump_data_space_generation(generation)?;
+        new_state.db.bump_data_space_generation(generation)?;
         *guard = DataSpace {
-            db: new_db,
+            db: new_state.db,
             path: path.clone(),
-            space_id: new_space_id.clone(),
+            space_id: new_state.space_id.clone(),
             generation,
-            schema_version,
+            schema_version: new_state.schema_version,
         };
         let snapshot = guard.snapshot();
         drop(guard);
-        self.register_space(&new_space_id, &path);
+        self.register_space(&snapshot.space_id, &path);
         *self.clone_warning.lock().unwrap() = None;
         self.refresh_sync_status();
         self.notify_changed("data-space");
@@ -503,7 +771,8 @@ impl WorkManagerService {
             let guard = self.state.lock().unwrap();
             (guard.space_id.clone(), guard.path.clone())
         };
-        if let Some(others) = self.registry_conflict(&space_id, &path) {
+        if let Some(others) = registry_conflict_at(self.registry_path.as_deref(), &space_id, &path)
+        {
             *self.clone_warning.lock().unwrap() = Some(format!(
                 "检测到克隆数据库：空间 {} 同时存在于 {} 与当前路径 {}。可在设置页明确生成新身份；不会自动修改任何库。",
                 space_id,
@@ -511,74 +780,19 @@ impl WorkManagerService {
                 path.to_string_lossy()
             ));
         }
-        self.register_space(&space_id, &path);
-    }
-
-    fn load_registry(&self) -> SpaceRegistry {
-        let Some(path) = self.registry_path.as_ref() else {
-            return SpaceRegistry::default();
-        };
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
-    }
-
-    fn save_registry(&self, registry: &SpaceRegistry) {
-        let Some(path) = self.registry_path.as_ref() else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(raw) = serde_json::to_string_pretty(registry) {
-            let _ = fs::write(path, raw);
-        }
+        register_space_at(self.registry_path.as_deref(), &space_id, &path);
     }
 
     fn registry_conflict(&self, space_id: &str, path: &Path) -> Option<Vec<String>> {
-        let registry = self.load_registry();
-        let current = path.to_string_lossy().to_string();
-        let others: Vec<String> = registry
-            .spaces
-            .get(space_id)?
-            .iter()
-            .filter(|p| p.as_str() != current)
-            .cloned()
-            .collect();
-        if others.is_empty() {
-            None
-        } else {
-            Some(others)
-        }
+        registry_conflict_at(self.registry_path.as_deref(), space_id, path)
     }
 
     fn unregister_space_path(&self, space_id: &str, path: &Path) {
-        if self.registry_path.is_none() {
-            return;
-        }
-        let mut registry = self.load_registry();
-        if let Some(paths) = registry.spaces.get_mut(space_id) {
-            let current = path.to_string_lossy().to_string();
-            paths.retain(|p| p != &current);
-            if paths.is_empty() {
-                registry.spaces.remove(space_id);
-            }
-        }
-        self.save_registry(&registry);
+        unregister_space_path_at(self.registry_path.as_deref(), space_id, path);
     }
 
     fn register_space(&self, space_id: &str, path: &Path) {
-        if self.registry_path.is_none() {
-            return;
-        }
-        let mut registry = self.load_registry();
-        let entry = registry.spaces.entry(space_id.to_string()).or_default();
-        let current = path.to_string_lossy().to_string();
-        if !entry.iter().any(|p| p == &current) {
-            entry.push(current);
-        }
-        self.save_registry(&registry);
+        register_space_at(self.registry_path.as_deref(), space_id, path);
     }
 
     pub fn clone_warning(&self) -> Option<String> {
@@ -781,9 +995,28 @@ impl WorkManagerService {
         input: crate::models::task::CreateTaskInput,
         idempotency_key: Option<String>,
     ) -> ServiceResult<Task> {
-        let snap = self.snapshot();
+        self.create_task_with_binding(input, idempotency_key, None, None)
+    }
+
+    /// 校验空间绑定与任务写入在同一把锁内，避免校验后切库导致写入新库。
+    pub fn create_task_with_binding(
+        &self,
+        input: crate::models::task::CreateTaskInput,
+        idempotency_key: Option<String>,
+        data_space_id: Option<&str>,
+        expected_generation: Option<u64>,
+    ) -> ServiceResult<Task> {
         let guard = self.state.lock().unwrap();
-        if let Some(key) = idempotency_key.as_deref().filter(|k| !k.trim().is_empty()) {
+        Self::check_binding_locked(&guard, data_space_id, expected_generation)?;
+        let snap = guard.snapshot();
+        #[cfg(test)]
+        {
+            let hook = self.toctou_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let task = if let Some(key) = idempotency_key.as_deref().filter(|k| !k.trim().is_empty()) {
             let payload_hash = crate::storage::integration::publish_payload_hash(
                 &serde_json::to_value(&input).unwrap_or_default(),
             );
@@ -791,8 +1024,7 @@ impl WorkManagerService {
                 guard.db.lookup_idempotency(&snap.space_id, key)?
             {
                 if hash == payload_hash {
-                    let task = guard.db.get_task(&entity_id)?;
-                    return Ok(task);
+                    return Ok(guard.db.get_task(&entity_id)?);
                 }
                 return Err(ServiceError::idempotency_conflict(
                     "idempotency_key 已用于不同的创建内容",
@@ -806,11 +1038,10 @@ impl WorkManagerService {
                 &payload_hash,
                 &task.id,
             )?;
-            drop(guard);
-            self.notify_changed("task-create");
-            return Ok(task);
-        }
-        let task = guard.db.create_task(input)?;
+            task
+        } else {
+            guard.db.create_task(input)?
+        };
         drop(guard);
         self.notify_changed("task-create");
         Ok(task)
@@ -829,33 +1060,54 @@ impl WorkManagerService {
         input: TaskUpdateInput,
         idempotency_key: Option<String>,
     ) -> ServiceResult<Task> {
-        let snap = self.snapshot();
-        let Some(key) = idempotency_key.filter(|k| !k.trim().is_empty()) else {
-            return self.update_task(id, input);
-        };
-        let guard = self.state_lock();
-        let payload_hash = crate::storage::integration::publish_payload_hash(
-            &serde_json::to_value(&input).unwrap_or_default(),
-        );
-        if let Some((_scope, hash, entity_id)) =
-            guard.db.lookup_idempotency(&snap.space_id, &key)?
+        self.update_task_idempotent_with_binding(id, input, idempotency_key, None, None)
+    }
+
+    /// 校验空间绑定与任务更新在同一把锁内。
+    pub fn update_task_idempotent_with_binding(
+        &self,
+        id: &str,
+        input: TaskUpdateInput,
+        idempotency_key: Option<String>,
+        data_space_id: Option<&str>,
+        expected_generation: Option<u64>,
+    ) -> ServiceResult<Task> {
+        let guard = self.state.lock().unwrap();
+        Self::check_binding_locked(&guard, data_space_id, expected_generation)?;
+        let snap = guard.snapshot();
+        #[cfg(test)]
         {
-            if hash == payload_hash {
-                let task = guard.db.get_task(&entity_id)?;
-                return Ok(task);
+            let hook = self.toctou_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook();
             }
-            return Err(ServiceError::idempotency_conflict(
-                "idempotency_key 已用于不同的更新内容",
-            ));
         }
-        let task = guard.db.update_task_details(id, input)?;
-        guard.db.insert_idempotency(
-            &snap.space_id,
-            &key,
-            "task.update",
-            &payload_hash,
-            &task.id,
-        )?;
+        let task = if let Some(key) = idempotency_key.filter(|k| !k.trim().is_empty()) {
+            let payload_hash = crate::storage::integration::publish_payload_hash(
+                &serde_json::to_value(&input).unwrap_or_default(),
+            );
+            if let Some((_scope, hash, entity_id)) =
+                guard.db.lookup_idempotency(&snap.space_id, &key)?
+            {
+                if hash == payload_hash {
+                    return Ok(guard.db.get_task(&entity_id)?);
+                }
+                return Err(ServiceError::idempotency_conflict(
+                    "idempotency_key 已用于不同的更新内容",
+                ));
+            }
+            let task = guard.db.update_task_details(id, input)?;
+            guard.db.insert_idempotency(
+                &snap.space_id,
+                &key,
+                "task.update",
+                &payload_hash,
+                &task.id,
+            )?;
+            task
+        } else {
+            guard.db.update_task_details(id, input)?
+        };
         drop(guard);
         self.notify_changed("task-update");
         Ok(task)
@@ -869,8 +1121,7 @@ impl WorkManagerService {
         data_space_id: Option<&str>,
         expected_generation: Option<u64>,
     ) -> ServiceResult<Task> {
-        self.require_write_binding(data_space_id, expected_generation)?;
-        self.create_task(input, idempotency_key)
+        self.create_task_with_binding(input, idempotency_key, data_space_id, expected_generation)
     }
 
     /// MCP 更新：先强制校验空间绑定。
@@ -882,8 +1133,13 @@ impl WorkManagerService {
         data_space_id: Option<&str>,
         expected_generation: Option<u64>,
     ) -> ServiceResult<Task> {
-        self.require_write_binding(data_space_id, expected_generation)?;
-        self.update_task_idempotent(id, input, idempotency_key)
+        self.update_task_idempotent_with_binding(
+            id,
+            input,
+            idempotency_key,
+            data_space_id,
+            expected_generation,
+        )
     }
 
     pub fn update_task_status(
@@ -1108,6 +1364,11 @@ impl WorkManagerService {
             .unwrap_or("local-user");
 
         let guard = self.state_lock();
+        Self::check_binding_locked(
+            &guard,
+            input.data_space_id.as_deref(),
+            input.expected_generation,
+        )?;
         let operation = guard
             .db
             .get_operation(&input.operation_id)?
@@ -1214,6 +1475,15 @@ impl WorkManagerService {
     }
 
     /// 原子抢占同步作业租约：只有一个调用者能开始，其余返回 false。
+    pub fn recheck_budget(&self) -> u32 {
+        self.recheck_budget.load(Ordering::SeqCst).max(1)
+    }
+
+    /// 测试/诊断可调小预算；默认 500。
+    pub fn set_recheck_budget(&self, budget: u32) {
+        self.recheck_budget.store(budget.max(1), Ordering::SeqCst);
+    }
+
     pub(crate) fn try_begin_sync(&self) -> bool {
         self.syncing
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -1351,4 +1621,96 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
 /// 供 MCP 层构造稳定的筛选 hash。
 pub fn filter_hash(value: &serde_json::Value) -> String {
     crate::storage::integration::content_hash(&serde_json::to_string(value).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod r3_toctou_tests {
+    use super::*;
+    use crate::integrations::fake::FakeAdapter;
+    use crate::models::task::CreateTaskInput;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    fn temp_db(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wm-toctou-{}-{}", tag, uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("tasks.db")
+    }
+
+    #[test]
+    fn create_binding_check_and_write_share_the_same_state_lock() {
+        let db1 = temp_db("old");
+        let db2 = temp_db("new");
+        let adapter = Arc::new(FakeAdapter::new(vec![])) as Arc<dyn ZenTaoAdapter>;
+        let service = Arc::new(WorkManagerService::open(&db1, adapter).unwrap());
+        let (space, generation) = service.space_identity();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        service.set_toctou_hook(Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }));
+
+        let (switch_ready_tx, switch_ready_rx) = mpsc::channel();
+        let (switch_release_tx, switch_release_rx) = mpsc::channel();
+        let switch_release_rx = Mutex::new(switch_release_rx);
+        service.set_switch_hook(Arc::new(move || {
+            switch_ready_tx.send(()).unwrap();
+            switch_release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        }));
+
+        let creator = service.clone();
+        let space_for_create = space.clone();
+        let create = thread::spawn(move || {
+            creator.create_task_with_binding(
+                CreateTaskInput {
+                    title: "锁内写入".into(),
+                    project_id: None,
+                    description: None,
+                    priority: None,
+                    parent_id: None,
+                },
+                None,
+                Some(&space_for_create),
+                Some(generation),
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("创建应进入锁内钩子");
+
+        let switcher = service.clone();
+        let db2_for_switch = db2.clone();
+        let switch = thread::spawn(move || switcher.switch_db_with_options(db2_for_switch, false));
+        // 切库线程已启动，但会先尝试读取状态锁；创建仍持锁，因此它不能插入校验与写入之间。
+        release_tx.send(()).unwrap();
+        let task = create.join().unwrap().expect("创建应成功");
+        switch_ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("切库应在创建完成后到达锁前钩子");
+        switch_release_tx.send(()).unwrap();
+        switch.join().unwrap().expect("切库应成功");
+
+        let old = Database::new(&db1).unwrap();
+        assert!(old.get_task(&task.id).is_ok(), "任务必须写入校验时的旧空间");
+        let new = Database::new(&db2).unwrap();
+        assert!(
+            new.get_task(&task.id).is_err(),
+            "旧请求绝不能写入切库后的新空间"
+        );
+
+        let _ = std::fs::remove_dir_all(db1.parent().unwrap());
+        let _ = std::fs::remove_dir_all(db2.parent().unwrap());
+    }
 }

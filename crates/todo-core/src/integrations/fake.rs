@@ -50,6 +50,8 @@ pub struct FakeAdapter {
     pub create_mode: Mutex<FakeCreateMode>,
     pub remote_tasks: Mutex<HashMap<String, RemoteTaskData>>,
     pub verify_fails: Mutex<HashSet<String>>,
+    /// 重核/详情 GET 的确定性错误注入（用于 403/404/CLI 退出等路径）。
+    pub get_task_error: Mutex<Option<AdapterError>>,
     pub list_hook: Mutex<Option<Arc<dyn Fn(u32) + Send + Sync>>>,
     pub context: Mutex<ZenTaoContext>,
     pub executions: Mutex<Vec<ExecutionInfo>>,
@@ -67,6 +69,7 @@ impl FakeAdapter {
             create_mode: Mutex::new(FakeCreateMode::Success),
             remote_tasks: Mutex::new(HashMap::new()),
             verify_fails: Mutex::new(HashSet::new()),
+            get_task_error: Mutex::new(None),
             list_hook: Mutex::new(None),
             context: Mutex::new(ZenTaoContext {
                 site_id: "site-fake".into(),
@@ -146,6 +149,10 @@ impl FakeAdapter {
             .insert(task.id.clone(), task);
     }
 
+    pub fn set_get_task_error(&self, error: Option<AdapterError>) {
+        *self.get_task_error.lock().unwrap() = error;
+    }
+
     pub fn set_verify_fail(&self, remote_id: &str, fail: bool) {
         let mut set = self.verify_fails.lock().unwrap();
         if fail {
@@ -213,6 +220,9 @@ impl ZenTaoAdapter for FakeAdapter {
         _site: &SiteConfig,
         remote_id: &str,
     ) -> Result<RemoteTaskData, AdapterError> {
+        if let Some(err) = self.get_task_error.lock().unwrap().clone() {
+            return Err(err);
+        }
         if self.verify_fails.lock().unwrap().contains(remote_id) {
             return Err(AdapterError::new(
                 "FAKE_VERIFY_FAILED",

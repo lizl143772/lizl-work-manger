@@ -446,5 +446,24 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    if version < 12 {
+        // r3 审查修复：
+        // - 已映射对象重核的公平轮转与不可访问诊断；
+        // - 同步作业记录本轮重核覆盖/待核查数量。
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "
+            ALTER TABLE remote_links ADD COLUMN last_rechecked_at TEXT;
+            ALTER TABLE remote_links ADD COLUMN last_error TEXT;
+
+            ALTER TABLE sync_jobs ADD COLUMN recheck_checked INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE sync_jobs ADD COLUMN recheck_pending INTEGER NOT NULL DEFAULT 0;
+
+            INSERT INTO schema_migrations (version) VALUES (12);
+            ",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

@@ -77,6 +77,10 @@ export interface SyncOutcome {
   snapshot_updates: number;
   /** 时间解析等明确警告 */
   warnings: string[];
+  /** 本轮按 ID 重核数 */
+  recheck_checked: number;
+  /** 因预算留待后续轮次的已映射对象数 */
+  recheck_pending: number;
   complete: boolean;
   last_error: string | null;
   started_at: string;

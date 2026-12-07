@@ -15,8 +15,6 @@ use crate::storage::integration::{push_warning, ImportOutcome};
 
 const SYNC_PAGE_SIZE: u32 = 100;
 const MAX_PAGES: u32 = 1000;
-/// 每轮按 ID 重核的已映射对象上限；超出时明确 partial，不假装完整。
-const MAX_ID_RECHECKS: u32 = 500;
 
 pub(crate) fn sync_now_impl(
     service: &WorkManagerService,
@@ -52,6 +50,11 @@ fn run_sync(service: &WorkManagerService, input: SyncInput) -> ServiceResult<Syn
 
     let (snap, site, scope) = {
         let guard = service.state_lock();
+        WorkManagerService::check_binding_locked(
+            &guard,
+            input.data_space_id.as_deref(),
+            input.expected_generation,
+        )?;
         let snap = guard.snapshot();
         let (site, scope) = resolve_site_scope(
             &guard.db,
@@ -212,6 +215,8 @@ fn run_sync(service: &WorkManagerService, input: SyncInput) -> ServiceResult<Syn
                             tasks_skipped + page_skipped,
                             snapshot_updates + page_snapshot,
                             &warnings,
+                            0,
+                            0,
                         )?;
                     }
 
@@ -243,25 +248,23 @@ fn run_sync(service: &WorkManagerService, input: SyncInput) -> ServiceResult<Syn
         }
     }
 
-    // 已映射对象按远端 ID 重核：即使改指派、移出所选执行或进入 closed/cancel，
-    // 仍持续观察；列表消失/403/404 只记录警告，不删除本地任务。
-    let mapped_ids = {
+    // 已映射对象按远端 ID 重核：fair 轮转（last_rechecked_at 最久优先），
+    // 本轮页面已观察的对象不重复 GET；超出预算的留待后续轮次。
+    let budget = service.recheck_budget();
+    let (candidates, total_candidates) = {
         let guard = service.state_lock();
-        guard.db.list_mapped_remote_ids(&site.id)?
+        let total = guard.db.count_recheck_candidates(&site.id, &started_at)?;
+        let candidates = guard
+            .db
+            .list_recheck_candidates(&site.id, &started_at, budget)?;
+        (candidates, total)
     };
-    let mut rechecked: u32 = 0;
-    for remote_id in mapped_ids {
+    let mut recheck_checked: u64 = 0;
+    for (link_id, remote_id) in candidates {
         if seen.contains(&remote_id) {
             continue;
         }
-        if rechecked >= MAX_ID_RECHECKS {
-            errors.push(format!(
-                "已映射任务超过 {} 条，本轮只重核前 {} 条",
-                MAX_ID_RECHECKS, MAX_ID_RECHECKS
-            ));
-            break;
-        }
-        rechecked += 1;
+        recheck_checked += 1;
         match service.adapter().get_task(&site, &remote_id) {
             Ok(remote) => {
                 seen.insert(remote_id.clone());
@@ -282,6 +285,7 @@ fn run_sync(service: &WorkManagerService, input: SyncInput) -> ServiceResult<Syn
                         ImportOutcome::SnapshotOnly => snapshot_here += 1,
                         ImportOutcome::Hidden | ImportOutcome::Unchanged => {}
                     }
+                    guard.db.mark_link_rechecked(&link_id)?;
                     guard.db.update_sync_job_progress(
                         &job_id,
                         pages_done,
@@ -292,6 +296,8 @@ fn run_sync(service: &WorkManagerService, input: SyncInput) -> ServiceResult<Syn
                         tasks_skipped,
                         snapshot_updates + snapshot_here,
                         &warnings,
+                        recheck_checked,
+                        0,
                     )?;
                 }
                 tasks_created += created_here;
@@ -299,17 +305,39 @@ fn run_sync(service: &WorkManagerService, input: SyncInput) -> ServiceResult<Syn
                 snapshot_updates += snapshot_here;
             }
             Err(err) => {
-                // 权限撤销、列表消失、远端真删都可能表现为 403/404；不能据此删除本地。
+                let inaccessible = is_inaccessible_error(&err);
                 let msg = format!(
                     "重核已映射任务 {} 失败（保留本地内容，不视作删除）：{}",
                     remote_id, err.message
                 );
                 push_warning(&mut warnings, msg.clone());
-                if err.retryable || err.ambiguous {
-                    errors.push(msg);
+                {
+                    let guard = service.state_lock();
+                    if !snapshot_matches(&guard.snapshot(), &snap) {
+                        return Err(ServiceError::data_space_changed(
+                            "切库后旧的同步结果被拒绝写入新数据空间",
+                        ));
+                    }
+                    if inaccessible {
+                        guard.db.mark_link_inaccessible(&link_id, &err.message)?;
+                    } else {
+                        guard.db.mark_link_rechecked(&link_id)?;
+                    }
                 }
+                // 任何重核失败都意味着完整性无法确认，不能假成功。
+                errors.push(msg);
             }
         }
+    }
+    let recheck_pending = total_candidates.saturating_sub(recheck_checked);
+    if recheck_pending > 0 {
+        push_warning(
+            &mut warnings,
+            format!(
+                "本轮重核 {}/{} 条已映射任务，剩余 {} 条将在后续轮次按最久未观察优先覆盖",
+                recheck_checked, total_candidates, recheck_pending
+            ),
+        );
     }
 
     let complete = errors.is_empty();
@@ -342,6 +370,8 @@ fn run_sync(service: &WorkManagerService, input: SyncInput) -> ServiceResult<Syn
             tasks_skipped,
             snapshot_updates,
             &warnings,
+            recheck_checked,
+            recheck_pending,
         )?;
         guard
             .db
@@ -370,6 +400,8 @@ fn run_sync(service: &WorkManagerService, input: SyncInput) -> ServiceResult<Syn
         tasks_skipped,
         snapshot_updates,
         warnings,
+        recheck_checked,
+        recheck_pending,
         complete,
         error_text,
         started_at,
@@ -490,6 +522,22 @@ fn should_import(
     true
 }
 
+fn is_inaccessible_error(err: &crate::integrations::AdapterError) -> bool {
+    let code = err.code.to_ascii_uppercase();
+    let msg = err.message.to_ascii_lowercase();
+    let permissionish = msg.contains("403")
+        || msg.contains("404")
+        || msg.contains("forbidden")
+        || msg.contains("not found")
+        || msg.contains("unauthorized")
+        || msg.contains("无权限")
+        || msg.contains("不存在");
+    matches!(
+        code.as_str(),
+        "REMOTE_NOT_FOUND" | "FORBIDDEN" | "UNAUTHORIZED" | "AUTH_REQUIRED"
+    ) || ((code == "REMOTE_ERROR" || code == "CLI_EXIT") && permissionish)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_outcome(
     job_id: &str,
@@ -504,6 +552,8 @@ fn build_outcome(
     tasks_skipped: u64,
     snapshot_updates: u64,
     warnings: Vec<String>,
+    recheck_checked: u64,
+    recheck_pending: u64,
     complete: bool,
     last_error: Option<String>,
     started_at: String,
@@ -523,6 +573,8 @@ fn build_outcome(
         tasks_skipped,
         snapshot_updates,
         warnings,
+        recheck_checked,
+        recheck_pending,
         complete,
         last_error,
         started_at,

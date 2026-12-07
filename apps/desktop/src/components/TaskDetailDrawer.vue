@@ -145,6 +145,7 @@ async function onPublished() {
 }
 
 const remoteStateLabel = computed(() => {
+  if (task.value?.remote?.availability === 'inaccessible') return '不可访问';
   const state = task.value?.remote?.remote_state;
   switch (state) {
     case 'todo': return '未开始';
