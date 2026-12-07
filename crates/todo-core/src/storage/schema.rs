@@ -417,5 +417,34 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    if version < 11 {
+        // r2 审查修复：
+        // - 站点明确时区（默认 Asia/Shanghai），用于把禅道日期归一化为 UTC；
+        // - unknown 发布操作的“人工确认未创建并解除”审计字段与新旧操作链。
+        // 全部为追加迁移，不改 v10。
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "
+            ALTER TABLE integration_sites ADD COLUMN timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai';
+
+            ALTER TABLE operations ADD COLUMN resolved_at TEXT;
+            ALTER TABLE operations ADD COLUMN resolved_by TEXT;
+            ALTER TABLE operations ADD COLUMN resolution_reason TEXT;
+            ALTER TABLE operations ADD COLUMN supersedes_operation_id TEXT;
+
+            ALTER TABLE publish_outbox ADD COLUMN resolved_at TEXT;
+            ALTER TABLE publish_outbox ADD COLUMN resolved_by TEXT;
+            ALTER TABLE publish_outbox ADD COLUMN resolution_reason TEXT;
+            ALTER TABLE publish_outbox ADD COLUMN supersedes_operation_id TEXT;
+
+            ALTER TABLE sync_jobs ADD COLUMN snapshot_updates INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE sync_jobs ADD COLUMN warnings_json TEXT;
+
+            INSERT INTO schema_migrations (version) VALUES (11);
+            ",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

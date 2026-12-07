@@ -3,9 +3,9 @@ import { ref, computed } from 'vue';
 import { api } from '../lib/api';
 import type {
   BindRemoteTaskInput, BindRemoteTaskResult, CliProbe, ExecutionInfo, IntegrationConfig,
-  IntegrationSiteInput, McpStatus, OperationInfo, PreparePublishInput, PublishInput,
-  PublishPreview, PublishResult, ServiceAppInfo, SiteConfig, SyncInput, SyncOutcome, SyncStatus,
-  ZenTaoContext,
+  IntegrationSiteInput, McpPermissions, McpStatus, OperationInfo, PreparePublishInput, PublishInput,
+  PublishPreview, PublishResult, ResolveUnknownOperationInput, ResolveUnknownOperationResult,
+  ServiceAppInfo, SiteConfig, SiteProbe, SyncInput, SyncOutcome, SyncStatus, ZenTaoContext,
 } from '../types/integration';
 
 /**
@@ -88,6 +88,10 @@ export const useIntegrationStore = defineStore('integration', () => {
     return probe.value;
   }
 
+  async function probeSite(siteId: string): Promise<SiteProbe> {
+    return api.probeIntegrationSite(siteId);
+  }
+
   async function saveSite(input: IntegrationSiteInput, siteId?: string): Promise<SiteConfig> {
     const site = siteId
       ? await api.updateIntegrationSite(siteId, input)
@@ -147,8 +151,18 @@ export const useIntegrationStore = defineStore('integration', () => {
     return op;
   }
 
-  async function setMcp(enabled: boolean, allowWrite: boolean) {
-    mcpStatus.value = await api.setMcpConfig(enabled, allowWrite);
+  async function resolveUnknown(input: ResolveUnknownOperationInput): Promise<ResolveUnknownOperationResult> {
+    const result = await api.resolveUnknownOperation(input);
+    await Promise.all([loadOperations(), loadServiceInfo()]);
+    return result;
+  }
+
+  async function setMcp(
+    enabled: boolean,
+    permissions: McpPermissions,
+    timeoutSecs?: number,
+  ) {
+    mcpStatus.value = await api.setMcpConfig(enabled, permissions, timeoutSecs);
     await loadServiceInfo();
   }
 
@@ -173,6 +187,7 @@ export const useIntegrationStore = defineStore('integration', () => {
     loadServiceInfo,
     loadAll,
     probeCli,
+    probeSite,
     saveSite,
     deleteSite,
     listExecutions,
@@ -181,6 +196,7 @@ export const useIntegrationStore = defineStore('integration', () => {
     preparePublish,
     publishTask,
     bindRemoteTask,
+    resolveUnknown,
     refreshOperation,
     setMcp,
   };

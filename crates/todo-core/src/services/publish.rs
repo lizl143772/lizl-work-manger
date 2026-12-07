@@ -215,6 +215,13 @@ pub(crate) fn publish_task_impl(
                 ));
             }
         }
+        if let Some(generation) = input.expected_generation {
+            if generation != snap.generation {
+                return Err(ServiceError::data_space_changed(
+                    "generation 已变化，请重新读取 wm_app_info",
+                ));
+            }
+        }
 
         let preview = guard
             .db
@@ -315,6 +322,9 @@ pub(crate) fn publish_task_impl(
             }
         }
 
+        let supersedes_operation_id = guard
+            .db
+            .latest_resolved_operation_for_task(&snap.space_id, &task.id)?;
         guard.db.insert_outbox(
             &operation_id,
             &snap.space_id,
@@ -325,6 +335,7 @@ pub(crate) fn publish_task_impl(
             &preview.preview_hash,
             &payload_json,
             Some(preview.task_revision),
+            supersedes_operation_id.as_deref(),
         )?;
         guard.db.upsert_operation(
             &operation_id,
@@ -704,6 +715,16 @@ fn outbox_to_result(row: &OutboxRow, db: &crate::storage::db::Database) -> Publi
                 .unwrap_or_else(|| "该 idempotency_key 对应原操作已失败。".into()),
             next_action: None,
             retryable: true,
+        },
+        "resolved" => PublishResult {
+            operation_id: row.operation_id.clone(),
+            status: "resolved".into(),
+            task_id: row.task_id.clone(),
+            remote,
+            message: "该 idempotency_key 对应的 unknown 操作已被人工解除；请重新预览并使用新的 key 发布。"
+                .into(),
+            next_action: Some("prepare_new_preview".into()),
+            retryable: false,
         },
         _ => PublishResult {
             operation_id: row.operation_id.clone(),

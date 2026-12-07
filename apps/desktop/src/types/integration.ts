@@ -21,6 +21,8 @@ export interface SiteConfig {
   profile_ref: string | null;
   account: string | null;
   display_name: string | null;
+  /** 站点时区（IANA 或固定偏移），用于归一化禅道日期 */
+  timezone: string;
   server_version: string | null;
   cli_version: string | null;
   capabilities: string[];
@@ -71,6 +73,10 @@ export interface SyncOutcome {
   tasks_created: number;
   tasks_updated: number;
   tasks_skipped: number;
+  /** 终态/快照变化但本地任务未变的条数 */
+  snapshot_updates: number;
+  /** 时间解析等明确警告 */
+  warnings: string[];
   complete: boolean;
   last_error: string | null;
   started_at: string;
@@ -163,7 +169,7 @@ export interface RemoteRef {
 
 export interface PublishResult {
   operation_id: string;
-  status: 'pending' | 'succeeded' | 'failed' | 'unknown';
+  status: 'pending' | 'succeeded' | 'failed' | 'unknown' | 'resolved';
   task_id: string;
   remote: RemoteRef | null;
   message: string;
@@ -192,6 +198,10 @@ export interface OperationInfo {
   retryable: boolean;
   next_action: string | null;
   result: Record<string, unknown> | null;
+  resolved_at: string | null;
+  resolved_by: string | null;
+  resolution_reason: string | null;
+  supersedes_operation_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -202,6 +212,7 @@ export interface IntegrationSiteInput {
   profile_ref?: string;
   account?: string;
   display_name?: string;
+  timezone?: string;
   execution_ids: number[];
   history_days?: number;
   interval_minutes?: number;
@@ -212,6 +223,8 @@ export interface SyncInput {
   site_id?: string;
   scope_id?: string;
   mode?: 'full';
+  data_space_id?: string;
+  expected_generation?: number;
 }
 
 export interface PreparePublishInput {
@@ -227,6 +240,7 @@ export interface PublishInput {
   preview_hash: string;
   idempotency_key: string;
   data_space_id?: string;
+  expected_generation?: number;
 }
 
 export interface BindRemoteTaskInput {
@@ -235,15 +249,68 @@ export interface BindRemoteTaskInput {
   remote_id: string;
   expected_revision?: number;
   operation_id?: string;
+  data_space_id?: string;
+  expected_generation?: number;
+}
+
+export interface McpPermissions {
+  tasks_write_local: boolean;
+  sync_run: boolean;
+  zentao_publish: boolean;
+  resolve_unknown: boolean;
+}
+
+export interface McpInstance {
+  instance_id: string;
+  pid: number;
+  app_mode: string;
+  data_space_id: string | null;
+  url: string;
+  enabled: boolean;
+  started_at: number;
+  last_seen: number;
+  timeout_secs: number;
+  path: string;
 }
 
 export interface McpStatus {
   enabled: boolean;
-  allow_write: boolean;
+  permissions: McpPermissions;
   port: number;
   url: string;
   token_configured: boolean;
   config_path: string;
+  instance_id: string;
+  app_mode: string;
+  timeout_secs: number;
+  legacy_allow_write_migrated: boolean;
+  instances: McpInstance[];
+}
+
+export interface SiteProbe {
+  site_id: string;
+  cli: CliProbe;
+  server_contact_ok: boolean;
+  execution_count: number;
+  server_version: string | null;
+  error: string | null;
+}
+
+export interface ResolveUnknownOperationInput {
+  operation_id: string;
+  data_space_id?: string;
+  expected_generation?: number;
+  expected_revision?: number;
+  confirmed_not_created: boolean;
+  reason: string;
+  actor?: string;
+}
+
+export interface ResolveUnknownOperationResult {
+  operation: OperationInfo;
+  task_id: string;
+  status: string;
+  next_action: string;
 }
 
 export interface ServiceAppInfo {
@@ -262,8 +329,10 @@ export interface ServiceAppInfo {
   };
   mcp: {
     enabled: boolean;
-    allow_write: boolean;
+    permissions: McpPermissions;
     url: string | null;
     token_configured: boolean;
+    instance_id: string | null;
   };
+  clone_warning: string | null;
 }

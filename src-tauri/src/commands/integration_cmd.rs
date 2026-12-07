@@ -4,14 +4,15 @@ use serde::Serialize;
 use tauri::{AppHandle, State};
 
 use crate::commands::CommandResult;
-use crate::mcp_settings::{save, McpFileConfig};
+use crate::mcp_settings::{self, InstanceEntry, McpPreferences};
 use crate::AppState;
 use todo_core::models::integration::{
     BindRemoteTaskInput, BindRemoteTaskResult, CliProbe, ExecutionInfo, IntegrationConfig,
     IntegrationSiteInput, OperationInfo, PreparePublishInput, PublishInput, PublishPreview,
-    PublishResult, SiteConfig, SyncInput, SyncOutcome, SyncStatus, ZenTaoContext,
+    PublishResult, ResolveUnknownOperationInput, ResolveUnknownOperationResult, SiteConfig,
+    SiteProbe, SyncInput, SyncOutcome, SyncStatus, ZenTaoContext,
 };
-use todo_core::{McpRuntimeConfig, ServiceAppInfo};
+use todo_core::{McpPermissions, McpRuntimeConfig, ServiceAppInfo};
 
 // ---------- 外部链接 ----------
 
@@ -52,6 +53,11 @@ pub fn get_integration_config(state: State<AppState>) -> CommandResult<Integrati
 #[tauri::command]
 pub fn probe_zentao_cli(state: State<AppState>) -> CommandResult<CliProbe> {
     Ok(state.service.probe_cli()?)
+}
+
+#[tauri::command]
+pub fn probe_integration_site(state: State<AppState>, site_id: String) -> CommandResult<SiteProbe> {
+    Ok(state.service.probe_site(&site_id)?)
 }
 
 #[tauri::command]
@@ -149,24 +155,46 @@ pub fn get_service_app_info(state: State<AppState>) -> CommandResult<ServiceAppI
     Ok(state.service.info()?)
 }
 
+// ---------- 未知操作解除 ----------
+
+#[tauri::command]
+pub fn resolve_unknown_operation(
+    state: State<AppState>,
+    mut input: ResolveUnknownOperationInput,
+) -> CommandResult<ResolveUnknownOperationResult> {
+    // 页面操作按“当前空间”执行；仍由服务层校验空间/generation（防止切库窗口）。
+    if input.data_space_id.is_none() {
+        let (space_id, generation) = state.service.space_identity();
+        input.data_space_id = Some(space_id);
+        input.expected_generation = Some(generation);
+    }
+    Ok(state.service.resolve_unknown_operation(input)?)
+}
+
 // ---------- MCP 设置 ----------
 
 #[derive(Serialize)]
 pub struct McpStatus {
     pub enabled: bool,
-    pub allow_write: bool,
+    pub permissions: McpPermissions,
     pub port: u16,
     pub url: String,
     /// 只说明 token 已配置，不返回明文。
     pub token_configured: bool,
     pub config_path: String,
+    pub instance_id: String,
+    pub app_mode: String,
+    pub timeout_secs: u64,
+    pub legacy_allow_write_migrated: bool,
+    /// 当前仍存活的实例；>1 时桥必须用 WM_MCP_INSTANCE 明确选择。
+    pub instances: Vec<InstanceEntry>,
 }
 
-fn mcp_status(state: &AppState) -> McpStatus {
+fn mcp_status(app: &AppHandle, state: &AppState) -> McpStatus {
     let (port, url) = state.mcp.endpoint.lock().unwrap().clone();
     McpStatus {
         enabled: state.mcp.enabled.load(Ordering::SeqCst),
-        allow_write: state.mcp.allow_write.load(Ordering::SeqCst),
+        permissions: state.mcp.permissions.read().unwrap().clone(),
         port,
         url,
         token_configured: !state.mcp.token.trim().is_empty(),
@@ -176,12 +204,17 @@ fn mcp_status(state: &AppState) -> McpStatus {
             .as_ref()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default(),
+        instance_id: state.mcp.instance_id.clone(),
+        app_mode: state.mcp.app_mode.clone(),
+        timeout_secs: state.mcp.timeout_secs.load(Ordering::SeqCst),
+        legacy_allow_write_migrated: state.mcp.legacy_allow_write_migrated,
+        instances: mcp_settings::list_instances(app),
     }
 }
 
 #[tauri::command]
-pub fn get_mcp_status(state: State<AppState>) -> CommandResult<McpStatus> {
-    Ok(mcp_status(&state))
+pub fn get_mcp_status(app: AppHandle, state: State<AppState>) -> CommandResult<McpStatus> {
+    Ok(mcp_status(&app, &state))
 }
 
 #[tauri::command]
@@ -189,20 +222,29 @@ pub fn set_mcp_config(
     app: AppHandle,
     state: State<AppState>,
     enabled: bool,
-    allow_write: bool,
+    permissions: McpPermissions,
+    timeout_secs: Option<u64>,
 ) -> CommandResult<McpStatus> {
+    let timeout = timeout_secs
+        .unwrap_or_else(|| state.mcp.timeout_secs.load(Ordering::SeqCst))
+        .clamp(30, 3600);
     state.mcp.enabled.store(enabled, Ordering::SeqCst);
-    state.mcp.allow_write.store(allow_write, Ordering::SeqCst);
+    *state.mcp.permissions.write().unwrap() = permissions.clone();
+    state.mcp.timeout_secs.store(timeout, Ordering::SeqCst);
 
     let (port, url) = state.mcp.endpoint.lock().unwrap().clone();
-    let file_cfg = McpFileConfig {
+    let prefs = McpPreferences {
         enabled,
-        allow_write,
-        token: state.mcp.token.clone(),
-        port,
-        url: url.clone(),
+        permissions: permissions.clone(),
+        timeout_secs: timeout,
+        preferred_port: if port == 0 {
+            mcp_settings::DEFAULT_MCP_PORT
+        } else {
+            port
+        },
+        legacy_allow_write_migrated: state.mcp.legacy_allow_write_migrated,
     };
-    save(&app, &file_cfg).map_err(|e| crate::commands::CommandError {
+    mcp_settings::save_preferences(&app, &prefs).map_err(|e| crate::commands::CommandError {
         code: "STORAGE_ERROR".into(),
         message: e,
         retryable: false,
@@ -210,12 +252,21 @@ pub fn set_mcp_config(
         next_action: None,
     })?;
 
+    let service_permissions = permissions.clone();
     state.service.set_mcp_config(McpRuntimeConfig {
         enabled,
-        allow_write,
+        permissions: service_permissions,
         url: Some(url),
         token_configured: !state.mcp.token.trim().is_empty(),
+        instance_id: Some(state.mcp.instance_id.clone()),
     });
 
-    Ok(mcp_status(&state))
+    if let Ok(mut entry) = state.mcp.entry.lock() {
+        entry.enabled = enabled;
+        entry.timeout_secs = timeout;
+        entry.last_seen = crate::now_unix();
+        let _ = mcp_settings::upsert_instance(&app, &entry);
+    }
+
+    Ok(mcp_status(&app, &state))
 }

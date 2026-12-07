@@ -1,17 +1,22 @@
-//! 同步服务：完整分页扫描、远端复合身份去重、失败页不推进水位、
-//! 切库在途隔离。网络调用全部在数据空间锁之外。
+//! 同步服务：按指定执行完整分页扫描全部状态，结合“本人相关”过滤新导入；
+//! 每轮再按远端 ID 重核已映射对象，保证改指派/关闭/取消后仍持续观察。
+//! 网络调用全部在数据空间锁之外；失败页不推进完整成功水位。
 
 use std::collections::HashSet;
 
 use chrono::{Duration, Utc};
 
+use crate::integrations::time::{parse_remote_datetime, SiteTimeZone};
 use crate::models::integration::{
     RemoteTaskData, RemoteTaskState, SiteConfig, SyncInput, SyncOutcome, SyncScope,
 };
 use crate::services::{DataSpaceSnapshot, ServiceError, ServiceResult, WorkManagerService};
+use crate::storage::integration::{push_warning, ImportOutcome};
 
 const SYNC_PAGE_SIZE: u32 = 100;
 const MAX_PAGES: u32 = 1000;
+/// 每轮按 ID 重核的已映射对象上限；超出时明确 partial，不假装完整。
+const MAX_ID_RECHECKS: u32 = 500;
 
 pub(crate) fn sync_now_impl(
     service: &WorkManagerService,
@@ -39,14 +44,13 @@ pub(crate) fn sync_now_impl(
 fn run_sync(service: &WorkManagerService, input: SyncInput) -> ServiceResult<SyncOutcome> {
     let mode = input.mode.clone().unwrap_or_else(|| "full".into());
     if mode != "full" {
-        // 首轮没有验证目标站点确实支持服务端修改时间过滤，不能假装增量。
         return Err(ServiceError::new(
             "CAPABILITY_MISSING",
             "尚未验证站点支持服务端修改时间过滤，当前只支持全量分页扫描（mode=full）",
         ));
     }
 
-    let (snap, site, scope, _checkpoint) = {
+    let (snap, site, scope) = {
         let guard = service.state_lock();
         let snap = guard.snapshot();
         let (site, scope) = resolve_site_scope(
@@ -54,8 +58,7 @@ fn run_sync(service: &WorkManagerService, input: SyncInput) -> ServiceResult<Syn
             input.site_id.as_deref(),
             input.scope_id.as_deref(),
         )?;
-        let checkpoint = guard.db.get_checkpoint(&scope.id)?;
-        (snap, site, scope, checkpoint)
+        (snap, site, scope)
     };
 
     if !scope.enabled || !site.enabled {
@@ -75,74 +78,185 @@ fn run_sync(service: &WorkManagerService, input: SyncInput) -> ServiceResult<Syn
     };
 
     let started_at = Utc::now().to_rfc3339();
+    let mut warnings: Vec<String> = Vec::new();
+    let tz = match SiteTimeZone::parse(&site.timezone) {
+        Ok(tz) => tz,
+        Err(e) => {
+            push_warning(&mut warnings, e);
+            SiteTimeZone::default_shanghai()
+        }
+    };
+    if scope.account.trim().is_empty() {
+        push_warning(
+            &mut warnings,
+            "同步范围未填写账号：无法证明新任务是否本人相关，本轮只更新已映射任务、不导入新任务",
+        );
+    }
+
+    let cutoff = history_cutoff(scope.history_days);
     let mut seen: HashSet<String> = HashSet::new();
     let mut pages_done: u32 = 0;
-    let mut pages_total: Option<u32> = None;
+    let mut pages_total_sum: Option<u32> = Some(0);
     let mut tasks_seen: u64 = 0;
     let mut tasks_created: u64 = 0;
     let mut tasks_updated: u64 = 0;
     let mut tasks_skipped: u64 = 0;
-    let mut page = 1u32;
-    let mut partial_reason: Option<String> = None;
+    let mut snapshot_updates: u64 = 0;
+    let mut errors: Vec<String> = Vec::new();
 
-    loop {
-        let page_result = service
-            .adapter()
-            .list_my_tasks(&site, &scope, page, SYNC_PAGE_SIZE);
+    for execution_id in scope.execution_ids.clone() {
+        let mut page = 1u32;
+        let mut last_fingerprint: Option<String> = None;
+        loop {
+            let page_result =
+                service
+                    .adapter()
+                    .list_execution_tasks(&site, execution_id, page, SYNC_PAGE_SIZE);
 
-        match page_result {
-            Err(err) => {
-                // 失败页不推进整体水位：只记录错误，last_success_at 保持不变。
-                let state = if pages_done > 0 { "partial" } else { "failed" };
-                let last_success = {
-                    let guard = service.state_lock();
-                    if snapshot_matches(&guard.snapshot(), &snap) {
-                        guard.db.record_sync_error(&scope.id, &err.message)?;
-                        guard
-                            .db
-                            .finish_sync_job(&job_id, state, false, Some(&err.message))?;
-                        guard
-                            .db
-                            .get_checkpoint(&scope.id)?
-                            .and_then(|(success, _)| success)
-                    } else {
-                        // 切库后不再写当前库。
-                        return Err(ServiceError::data_space_changed(
-                            "切库后旧的同步结果被拒绝写入新数据空间",
-                        ));
-                    }
-                };
-                return Ok(build_outcome(
-                    &job_id,
-                    &scope,
-                    &snap,
-                    state,
-                    pages_done,
-                    pages_total,
-                    tasks_seen,
-                    tasks_created,
-                    tasks_updated,
-                    tasks_skipped,
-                    false,
-                    Some(err.message),
-                    started_at,
-                    last_success,
-                ));
-            }
-            Ok(page_data) => {
-                pages_done += 1;
-                if pages_total.is_none() {
-                    pages_total = page_data.total.map(|total| {
-                        ((total + SYNC_PAGE_SIZE as u64 - 1) / SYNC_PAGE_SIZE as u64) as u32
-                    });
+            match page_result {
+                Err(err) => {
+                    errors.push(format!(
+                        "执行 {} 第 {} 页失败：{}",
+                        execution_id, page, err.message
+                    ));
+                    break;
                 }
+                Ok(page_data) => {
+                    pages_done += 1;
+                    if page == 1 {
+                        match page_data.total {
+                            Some(total) => {
+                                if let Some(sum) = pages_total_sum {
+                                    let pages =
+                                        (total + SYNC_PAGE_SIZE as u64 - 1) / SYNC_PAGE_SIZE as u64;
+                                    pages_total_sum = Some(sum + pages as u32);
+                                }
+                            }
+                            None => pages_total_sum = None,
+                        }
+                    }
 
-                let cutoff = history_cutoff(scope.history_days);
-                let mut new_in_page = 0u32;
-                let mut created = 0u64;
-                let mut updated = 0u64;
-                let mut skipped = 0u64;
+                    let fingerprint = page_fingerprint(&page_data.items);
+                    if page_data.has_more && last_fingerprint.as_deref() == Some(&fingerprint) {
+                        errors.push(format!("执行 {} 分页返回重复数据，已停止", execution_id));
+                        break;
+                    }
+                    last_fingerprint = Some(fingerprint);
 
+                    if page_data.has_more && page_data.items.is_empty() {
+                        errors.push(format!(
+                            "执行 {} 第 {} 页为空但仍有更多页",
+                            execution_id, page
+                        ));
+                        break;
+                    }
+                    if page_data.truncated {
+                        errors.push(format!("执行 {} 结果被远端截断", execution_id));
+                        break;
+                    }
+
+                    let mut page_created = 0u64;
+                    let mut page_updated = 0u64;
+                    let mut page_skipped = 0u64;
+                    let mut page_snapshot = 0u64;
+
+                    {
+                        let guard = service.state_lock();
+                        if !snapshot_matches(&guard.snapshot(), &snap) {
+                            return Err(ServiceError::data_space_changed(
+                                "切库后旧的同步结果被拒绝写入新数据空间",
+                            ));
+                        }
+                        for remote in &page_data.items {
+                            if remote.id.trim().is_empty() {
+                                page_skipped += 1;
+                                continue;
+                            }
+                            let mapped =
+                                guard.db.find_link(&site.id, "task", &remote.id)?.is_some();
+                            if !should_import(
+                                remote,
+                                &scope,
+                                mapped,
+                                cutoff.as_ref(),
+                                &tz,
+                                &mut warnings,
+                            ) {
+                                page_skipped += 1;
+                                continue;
+                            }
+                            tasks_seen += 1;
+                            if !seen.insert(remote.id.clone()) {
+                                // 分页重叠/跨执行重复：同一远端身份只落库一次。
+                                page_skipped += 1;
+                                continue;
+                            }
+                            match guard.db.apply_remote_task(&site, remote, &mut warnings)? {
+                                ImportOutcome::Created(_) => page_created += 1,
+                                ImportOutcome::Updated(_) => page_updated += 1,
+                                ImportOutcome::SnapshotOnly => page_snapshot += 1,
+                                ImportOutcome::Hidden | ImportOutcome::Unchanged => {}
+                            }
+                        }
+                        guard.db.update_sync_job_progress(
+                            &job_id,
+                            pages_done,
+                            pages_total_sum,
+                            tasks_seen,
+                            tasks_created + page_created,
+                            tasks_updated + page_updated,
+                            tasks_skipped + page_skipped,
+                            snapshot_updates + page_snapshot,
+                            &warnings,
+                        )?;
+                    }
+
+                    tasks_created += page_created;
+                    tasks_updated += page_updated;
+                    tasks_skipped += page_skipped;
+                    snapshot_updates += page_snapshot;
+
+                    if !page_data.has_more {
+                        break;
+                    }
+                    if page >= MAX_PAGES {
+                        errors.push(format!(
+                            "执行 {} 达到最大分页数 {}，结果可能不完整",
+                            execution_id, MAX_PAGES
+                        ));
+                        break;
+                    }
+                    page += 1;
+                }
+            }
+        }
+    }
+
+    // 已映射对象按远端 ID 重核：即使改指派、移出所选执行或进入 closed/cancel，
+    // 仍持续观察；列表消失/403/404 只记录警告，不删除本地任务。
+    let mapped_ids = {
+        let guard = service.state_lock();
+        guard.db.list_mapped_remote_ids(&site.id)?
+    };
+    let mut rechecked: u32 = 0;
+    for remote_id in mapped_ids {
+        if seen.contains(&remote_id) {
+            continue;
+        }
+        if rechecked >= MAX_ID_RECHECKS {
+            errors.push(format!(
+                "已映射任务超过 {} 条，本轮只重核前 {} 条",
+                MAX_ID_RECHECKS, MAX_ID_RECHECKS
+            ));
+            break;
+        }
+        rechecked += 1;
+        match service.adapter().get_task(&site, &remote_id) {
+            Ok(remote) => {
+                seen.insert(remote_id.clone());
+                let mut created_here = 0u64;
+                let mut updated_here = 0u64;
+                let mut snapshot_here = 0u64;
                 {
                     let guard = service.state_lock();
                     if !snapshot_matches(&guard.snapshot(), &snap) {
@@ -150,67 +264,50 @@ fn run_sync(service: &WorkManagerService, input: SyncInput) -> ServiceResult<Syn
                             "切库后旧的同步结果被拒绝写入新数据空间",
                         ));
                     }
-                    for remote in &page_data.items {
-                        if !in_scope(remote, &scope, cutoff.as_ref()) {
-                            skipped += 1;
-                            continue;
-                        }
-                        if remote.id.trim().is_empty() {
-                            skipped += 1;
-                            continue;
-                        }
-                        tasks_seen += 1;
-                        if !seen.insert(remote.id.clone()) {
-                            // 分页重叠/重复页：同一远端身份只落库一次。
-                            skipped += 1;
-                            continue;
-                        }
-                        new_in_page += 1;
-                        match guard.db.apply_remote_task(&site, remote)? {
-                            crate::storage::integration::ImportOutcome::Created(_) => created += 1,
-                            crate::storage::integration::ImportOutcome::Updated(_) => updated += 1,
-                            crate::storage::integration::ImportOutcome::Skipped => skipped += 1,
-                            crate::storage::integration::ImportOutcome::Hidden => skipped += 1,
-                        }
+                    tasks_seen += 1;
+                    match guard.db.apply_remote_task(&site, &remote, &mut warnings)? {
+                        ImportOutcome::Created(_) => created_here += 1,
+                        ImportOutcome::Updated(_) => updated_here += 1,
+                        ImportOutcome::SnapshotOnly => snapshot_here += 1,
+                        ImportOutcome::Hidden | ImportOutcome::Unchanged => {}
                     }
                     guard.db.update_sync_job_progress(
                         &job_id,
                         pages_done,
-                        pages_total,
+                        pages_total_sum,
                         tasks_seen,
-                        tasks_created + created,
-                        tasks_updated + updated,
-                        tasks_skipped + skipped,
+                        tasks_created + created_here,
+                        tasks_updated + updated_here,
+                        tasks_skipped,
+                        snapshot_updates + snapshot_here,
+                        &warnings,
                     )?;
                 }
-
-                tasks_created += created;
-                tasks_updated += updated;
-                tasks_skipped += skipped;
-
-                if page_data.truncated {
-                    partial_reason = Some("远端标记结果被截断，未声称全量成功".into());
-                    break;
+                tasks_created += created_here;
+                tasks_updated += updated_here;
+                snapshot_updates += snapshot_here;
+            }
+            Err(err) => {
+                // 权限撤销、列表消失、远端真删都可能表现为 403/404；不能据此删除本地。
+                let msg = format!(
+                    "重核已映射任务 {} 失败（保留本地内容，不视作删除）：{}",
+                    remote_id, err.message
+                );
+                push_warning(&mut warnings, msg.clone());
+                if err.retryable || err.ambiguous {
+                    errors.push(msg);
                 }
-                if !page_data.has_more || page_data.items.is_empty() {
-                    break;
-                }
-                if new_in_page == 0 {
-                    // 远端一直返回重复页；继续会死循环，按部分成功收尾。
-                    partial_reason = Some("分页返回重复数据，已停止以避免死循环".into());
-                    break;
-                }
-                if page >= MAX_PAGES {
-                    partial_reason = Some(format!("达到最大分页数 {}，结果可能不完整", MAX_PAGES));
-                    break;
-                }
-                page += 1;
             }
         }
     }
 
-    let complete = partial_reason.is_none();
+    let complete = errors.is_empty();
     let state = if complete { "succeeded" } else { "partial" };
+    let error_text = if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("；"))
+    };
 
     let last_success = {
         let guard = service.state_lock();
@@ -221,19 +318,31 @@ fn run_sync(service: &WorkManagerService, input: SyncInput) -> ServiceResult<Syn
         }
         if complete {
             guard.db.record_sync_success(&scope.id, true)?;
-        } else if let Some(reason) = partial_reason.as_deref() {
+        } else if let Some(reason) = error_text.as_deref() {
             guard.db.record_sync_error(&scope.id, reason)?;
         }
+        guard.db.update_sync_job_progress(
+            &job_id,
+            pages_done,
+            pages_total_sum,
+            tasks_seen,
+            tasks_created,
+            tasks_updated,
+            tasks_skipped,
+            snapshot_updates,
+            &warnings,
+        )?;
         guard
             .db
-            .finish_sync_job(&job_id, state, complete, partial_reason.as_deref())?;
+            .finish_sync_job(&job_id, state, complete, error_text.as_deref())?;
         guard
             .db
             .get_checkpoint(&scope.id)?
             .and_then(|(success, _)| success)
     };
 
-    if tasks_created + tasks_updated > 0 {
+    if tasks_created + tasks_updated + snapshot_updates > 0 {
+        // 终态/快照变化也要让页面刷新，不能只看本地任务是否更新。
         service.notify_changed("sync");
     }
 
@@ -243,13 +352,15 @@ fn run_sync(service: &WorkManagerService, input: SyncInput) -> ServiceResult<Syn
         &snap,
         state,
         pages_done,
-        pages_total,
+        pages_total_sum,
         tasks_seen,
         tasks_created,
         tasks_updated,
         tasks_skipped,
+        snapshot_updates,
+        warnings,
         complete,
-        partial_reason,
+        error_text,
         started_at,
         last_success,
     ))
@@ -285,17 +396,47 @@ fn history_cutoff(history_days: i64) -> Option<chrono::DateTime<Utc>> {
     }
 }
 
-fn in_scope(
+fn page_fingerprint(items: &[RemoteTaskData]) -> String {
+    let mut text = String::new();
+    for item in items {
+        text.push_str(&item.id);
+        text.push('|');
+        text.push_str(&item.status);
+        text.push(';');
+    }
+    crate::storage::integration::content_hash(&text)
+}
+
+/// 新导入是否属于“本人相关”。已映射对象一律继续观察（返回 true）。
+fn should_import(
     remote: &RemoteTaskData,
     scope: &SyncScope,
+    mapped: bool,
     cutoff: Option<&chrono::DateTime<Utc>>,
+    tz: &SiteTimeZone,
+    warnings: &mut Vec<String>,
 ) -> bool {
-    if !scope.execution_ids.is_empty() {
-        match remote.execution_id {
-            Some(id) if scope.execution_ids.contains(&id) => {}
-            _ => return false,
-        }
+    if mapped {
+        return true;
     }
+    let account = scope.account.trim();
+    if account.is_empty() {
+        return false;
+    }
+    let is_mine = [
+        remote.assigned_to.as_deref(),
+        remote.opened_by.as_deref(),
+        remote.finished_by.as_deref(),
+        remote.closed_by.as_deref(),
+        remote.canceled_by.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|v| v.eq_ignore_ascii_case(account));
+    if !is_mine {
+        return false;
+    }
+
     let status_filter = scope.status_filter.trim();
     if !status_filter.is_empty() && status_filter != "all" {
         let allowed: HashSet<&str> = status_filter.split(',').map(|s| s.trim()).collect();
@@ -303,25 +444,34 @@ fn in_scope(
             return false;
         }
     }
-    // 完成任务按历史窗口过滤；未完成不设创建时间下限。
+
     let state = remote.derive_state();
     if matches!(
         state,
         RemoteTaskState::Completed | RemoteTaskState::ClosedDone
     ) {
         if let Some(cutoff) = cutoff {
-            let date = remote
+            let raw = remote
                 .finished_date
                 .as_deref()
                 .or(remote.closed_date.as_deref())
                 .or(remote.last_edited_date.as_deref());
-            if let Some(date) = date.and_then(|d| {
-                chrono::DateTime::parse_from_rfc3339(d)
-                    .ok()
-                    .map(|v| v.with_timezone(&Utc))
-            }) {
-                if date < *cutoff {
-                    return false;
+            if let Some(raw) = raw {
+                let parsed = parse_remote_datetime(Some(raw), tz);
+                if let Some(w) = parsed.warning {
+                    // 解析失败时明确告警，并保留导入，避免静默扩大或缩小过滤。
+                    push_warning(
+                        warnings,
+                        format!(
+                            "任务 {} 历史窗口时间无法解析：{}（已保留导入）",
+                            remote.id, w
+                        ),
+                    );
+                }
+                if let Some(dt) = parsed.utc {
+                    if dt < *cutoff {
+                        return false;
+                    }
                 }
             }
         }
@@ -341,6 +491,8 @@ fn build_outcome(
     tasks_created: u64,
     tasks_updated: u64,
     tasks_skipped: u64,
+    snapshot_updates: u64,
+    warnings: Vec<String>,
     complete: bool,
     last_error: Option<String>,
     started_at: String,
@@ -358,6 +510,8 @@ fn build_outcome(
         tasks_created,
         tasks_updated,
         tasks_skipped,
+        snapshot_updates,
+        warnings,
         complete,
         last_error,
         started_at,

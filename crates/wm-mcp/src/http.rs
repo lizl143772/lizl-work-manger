@@ -165,6 +165,21 @@ fn handle_connection(
         );
     }
 
+    // 规范要求：客户端在初始化后发送 MCP-Protocol-Version；无效版本返回 400。
+    // 缺省时按向后兼容接受，init 阶段仍会协商。
+    if let Some(version) = request.headers.get("mcp-protocol-version") {
+        if !crate::SUPPORTED_PROTOCOL_VERSIONS.contains(&version.trim()) {
+            return write_json_error(
+                &mut stream,
+                400,
+                "Bad Request",
+                -32600,
+                "不支持的 MCP-Protocol-Version",
+                None,
+            );
+        }
+    }
+
     if request.path != "/mcp" && request.path != "/" {
         return write_json_error(
             &mut stream,

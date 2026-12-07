@@ -3,6 +3,7 @@ import { ref, computed, onMounted } from 'vue';
 import { useIntegrationStore } from '../stores/integrationStore';
 import { useUiStore } from '../stores/uiStore';
 import { useProjectStore } from '../stores/projectStore';
+import type { OperationInfo } from '../types/integration';
 import { api } from '../lib/api';
 import {
   RefreshCw, CloudDownload, CheckCircle2, AlertTriangle, XCircle, ExternalLink, Clock3,
@@ -13,13 +14,17 @@ const uiStore = useUiStore();
 const projectStore = useProjectStore();
 
 const running = ref(false);
+const resolveTarget = ref<OperationInfo | null>(null);
+const resolveReason = ref('');
+const resolveConfirmed = ref(false);
+const resolving = ref(false);
 
 const status = computed(() => integrationStore.syncStatus);
 const scopeText = computed(() => {
   const scope = status.value?.scope;
   if (!scope) return '尚未配置同步范围';
   const ids = scope.execution_ids.length ? scope.execution_ids.join(', ') : '未选择执行';
-  return `执行 ${ids} · 指派给我 · 每 ${scope.interval_minutes} 分钟 · 历史 ${scope.history_days || '不限'} 天`;
+  return `执行 ${ids} · 本人相关（指派/创建/完成/关闭/取消） · 每 ${scope.interval_minutes} 分钟 · 历史 ${scope.history_days || '不限'} 天`;
 });
 
 const nextPollText = computed(() => {
@@ -70,7 +75,7 @@ async function syncNow() {
   try {
     const outcome = await integrationStore.runSync({ mode: 'full' });
     if (outcome.state === 'succeeded') {
-      uiStore.showMessage(`同步完成：新增 ${outcome.tasks_created}，更新 ${outcome.tasks_updated}`, 'success');
+      uiStore.showMessage(`同步完成：新增 ${outcome.tasks_created}，更新 ${outcome.tasks_updated}，快照变化 ${outcome.snapshot_updates}`, 'success');
     } else {
       uiStore.showMessage(`同步${stateLabel(outcome.state)}：${outcome.last_error || '请查看分页进度'}`, 'error');
     }
@@ -80,6 +85,47 @@ async function syncNow() {
     uiStore.showMessage(e.message || '同步失败', 'error');
   } finally {
     running.value = false;
+  }
+}
+
+function openResolve(op: OperationInfo) {
+  resolveTarget.value = op;
+  resolveReason.value = '';
+  resolveConfirmed.value = false;
+}
+
+async function confirmResolve() {
+  const op = resolveTarget.value;
+  if (!op) return;
+  if (!resolveConfirmed.value || !resolveReason.value.trim()) {
+    uiStore.showMessage('请填写核查原因并勾选“已确认远端未创建”', 'error');
+    return;
+  }
+  resolving.value = true;
+  try {
+    let expectedRevision: number | undefined;
+    if (op.task_id) {
+      try {
+        const task = await api.getTask(op.task_id);
+        expectedRevision = task.revision;
+      } catch {
+        // 任务可能已被清理；服务端仍会校验操作与空间
+      }
+    }
+    const result = await integrationStore.resolveUnknown({
+      operation_id: op.operation_id,
+      expected_revision: expectedRevision,
+      confirmed_not_created: true,
+      reason: resolveReason.value.trim(),
+      actor: 'desktop-ui',
+    });
+    uiStore.showMessage(`操作 ${result.operation.operation_id} 已解除；请重新预览发布`, 'success');
+    resolveTarget.value = null;
+    await integrationStore.loadOperations();
+  } catch (e: any) {
+    uiStore.showMessage(e.message || '解除失败', 'error');
+  } finally {
+    resolving.value = false;
   }
 }
 
@@ -168,6 +214,9 @@ async function openRemote(url: string | null) {
             · 跳过 {{ status.last_outcome.tasks_skipped }}
           </p>
           <p v-if="status.last_outcome.last_error" class="mt-1 text-rose-600">{{ status.last_outcome.last_error }}</p>
+          <div v-if="status.last_outcome.warnings?.length" class="mt-1 text-amber-600 space-y-0.5">
+            <p v-for="(w, i) in status.last_outcome.warnings" :key="i">· {{ w }}</p>
+          </div>
         </div>
       </section>
 
@@ -196,6 +245,11 @@ async function openRemote(url: string | null) {
               <span class="text-slate-400">{{ op.operation_id.slice(0, 8) }}…</span>
               <div class="flex-1"></div>
               <button @click="verify(op.operation_id)" class="px-2 py-1 rounded-md bg-white/70 hover:bg-white text-[11px] text-slate-600">核查</button>
+              <button
+                v-if="op.status === 'unknown'"
+                @click="openResolve(op)"
+                class="px-2 py-1 rounded-md bg-white/70 hover:bg-white text-[11px] text-amber-700"
+              >确认未创建并解除</button>
               <a
                 v-if="op.web_url"
                 :href="op.web_url"
@@ -246,6 +300,40 @@ async function openRemote(url: string | null) {
           </table>
         </div>
       </section>
+
+      <!-- 解除 unknown 操作 -->
+      <Teleport to="body">
+        <div v-if="resolveTarget" class="fixed inset-0 z-[200] flex items-center justify-center p-4">
+          <div class="absolute inset-0 bg-slate-900/40 backdrop-blur-sm" @click="resolveTarget = null"></div>
+          <div class="relative bg-white rounded-2xl shadow-2xl border border-slate-100 w-full max-w-lg p-5 space-y-3" @click.stop>
+            <div class="flex items-center gap-2">
+              <AlertTriangle class="w-4 h-4 text-amber-500" />
+              <h3 class="text-[15px] font-semibold text-slate-800">解除未知发布操作</h3>
+            </div>
+            <p class="text-[12px] text-slate-600">
+              只有在人工核查并确认禅道远端**没有创建**时才使用。解除只影响原操作，不会删除任何远端数据；
+              之后请重新预览并用新的 idempotency key 发布。
+            </p>
+            <p class="text-[11px] text-slate-400">操作 {{ resolveTarget.operation_id }} · 任务 {{ resolveTarget.task_id || '—' }}</p>
+            <label class="block">
+              <span class="text-[12px] text-slate-500">核查原因（写入审计）</span>
+              <textarea v-model="resolveReason" rows="3" class="mt-1 w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-2 text-[12px]" placeholder="例如：已在禅道按标题/时间搜索并查看执行，确认没有该任务"></textarea>
+            </label>
+            <label class="flex items-center gap-2 text-[12px] text-slate-600">
+              <input v-model="resolveConfirmed" type="checkbox" />
+              我已核查禅道，确认远端未创建该任务
+            </label>
+            <div class="flex justify-end gap-2">
+              <button @click="resolveTarget = null" class="px-3 py-1.5 rounded-lg text-[12px] text-slate-600 hover:bg-slate-100">取消</button>
+              <button
+                @click="confirmResolve"
+                :disabled="resolving || !resolveConfirmed || !resolveReason.trim()"
+                class="px-3 py-1.5 rounded-lg text-[12px] text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-50"
+              >{{ resolving ? '解除中…' : '确认解除' }}</button>
+            </div>
+          </div>
+        </div>
+      </Teleport>
 
       <p class="text-[11px] text-slate-400">
         同步只在应用运行期间发生（启动后补拉一次，之后按范围间隔轮询）。关闭应用、电脑休眠或断网时没有实时保证；Orca 也没有禅道事件。

@@ -3,9 +3,9 @@ import type { Task, Project, TaskPage, TaskCountsSummary, CreateTaskInput, TaskQ
 import type { PasswordEntry, PasswordPage, PasswordCategory, CreatePasswordInput, UpdatePasswordInput, PasswordQuery } from '../types/password';
 import type {
   BindRemoteTaskInput, BindRemoteTaskResult, CliProbe, ExecutionInfo, IntegrationConfig,
-  IntegrationSiteInput, McpStatus, OperationInfo, PreparePublishInput, PublishInput,
-  PublishPreview, PublishResult, ServiceAppInfo, SiteConfig, SyncInput, SyncOutcome, SyncStatus,
-  ZenTaoContext,
+  IntegrationSiteInput, McpPermissions, McpStatus, OperationInfo, PreparePublishInput, PublishInput,
+  PublishPreview, PublishResult, ResolveUnknownOperationInput, ResolveUnknownOperationResult,
+  ServiceAppInfo, SiteConfig, SiteProbe, SyncInput, SyncOutcome, SyncStatus, ZenTaoContext,
 } from '../types/integration';
 
 export const api = {
@@ -41,10 +41,13 @@ export const api = {
 
   // App
   getAppInfo: () => invoke<AppInfo>('get_app_info'),
-  /** 切换数据库文件，立即生效；返回切换后的应用信息 */
-  setDbPath: (path: string) => invoke<AppInfo>('set_db_path', { path }),
+  /** 切换数据库文件，立即生效；克隆库需显式 allowCloneNewIdentity */
+  setDbPath: (path: string, allowCloneNewIdentity = false) =>
+    invoke<AppInfo>('set_db_path', { path, allowCloneNewIdentity }),
   /** 恢复默认数据库位置 */
   resetDbPath: () => invoke<AppInfo>('reset_db_path'),
+  /** 用户明确确认为克隆库生成新身份 */
+  regenerateSpaceIdentity: () => invoke<AppInfo>('regenerate_space_identity'),
 
   // Projects
   listProjects: (includeArchived: boolean = false) => invoke<Project[]>('list_projects', { includeArchived }),
@@ -65,6 +68,8 @@ export const api = {
   // 禅道集成
   getIntegrationConfig: () => invoke<IntegrationConfig>('get_integration_config'),
   probeZentaoCli: () => invoke<CliProbe>('probe_zentao_cli'),
+  probeIntegrationSite: (siteId: string) =>
+    invoke<SiteProbe>('probe_integration_site', { siteId }),
   createIntegrationSite: (input: IntegrationSiteInput) =>
     invoke<SiteConfig>('create_integration_site', { input }),
   updateIntegrationSite: (siteId: string, input: IntegrationSiteInput) =>
@@ -88,12 +93,14 @@ export const api = {
   listOperations: (limit = 50) => invoke<OperationInfo[]>('list_operations', { limit }),
   getOperation: (operationId: string) =>
     invoke<OperationInfo | null>('get_operation', { operationId }),
+  resolveUnknownOperation: (input: ResolveUnknownOperationInput) =>
+    invoke<ResolveUnknownOperationResult>('resolve_unknown_operation', { input }),
   getServiceAppInfo: () => invoke<ServiceAppInfo>('get_service_app_info'),
 
   // MCP
   getMcpStatus: () => invoke<McpStatus>('get_mcp_status'),
-  setMcpConfig: (enabled: boolean, allowWrite: boolean) =>
-    invoke<McpStatus>('set_mcp_config', { enabled, allowWrite }),
+  setMcpConfig: (enabled: boolean, permissions: McpPermissions, timeoutSecs?: number) =>
+    invoke<McpStatus>('set_mcp_config', { enabled, permissions, timeoutSecs }),
   /** 用系统浏览器打开 http/https 链接（禅道任务页） */
   openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),
 };

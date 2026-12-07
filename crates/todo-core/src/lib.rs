@@ -8,10 +8,11 @@ pub use error::{Result, TodoError};
 pub use integrations::{AdapterError, ZenTaoAdapter};
 pub use models::integration::{
     AppInfo, BindRemoteTaskInput, BindRemoteTaskResult, CliProbe, CreateRemoteTaskPayload,
-    ExecutionInfo, IntegrationConfig, IntegrationSiteInput, OperationInfo, PreparePublishInput,
-    PublishFields, PublishInput, PublishPreview, PublishResult, RemoteLinkInfo, RemoteRef,
-    RemoteTaskData, RemoteTaskPage, RemoteTaskState, SiteConfig, SyncInput, SyncOutcome, SyncScope,
-    SyncStatus, ZenTaoContext,
+    ExecutionInfo, IntegrationConfig, IntegrationSiteInput, McpPermissions, OperationInfo,
+    PreparePublishInput, PublishFields, PublishInput, PublishPreview, PublishResult,
+    RemoteLinkInfo, RemoteRef, RemoteTaskData, RemoteTaskPage, RemoteTaskState,
+    ResolveUnknownOperationInput, ResolveUnknownOperationResult, SiteConfig, SiteProbe, SyncInput,
+    SyncOutcome, SyncScope, SyncStatus, ZenTaoContext,
 };
 pub use models::password::{
     CreatePasswordInput, PasswordCategory, PasswordEntry, PasswordPage, PasswordQuery,
@@ -23,7 +24,7 @@ pub use models::task::{
     TaskStats, TaskStatus,
 };
 pub use services::{
-    DataSpaceSnapshot, McpRuntimeConfig, ServiceAppInfo, ServiceError, ServiceResult,
+    DataSpaceSnapshot, McpRuntimeConfig, ServiceAppInfo, ServiceError, ServiceResult, SpaceBinding,
     WorkManagerService,
 };
 pub use storage::db::Database;

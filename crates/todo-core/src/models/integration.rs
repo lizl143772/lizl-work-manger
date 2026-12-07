@@ -20,6 +20,19 @@ pub struct CliProbe {
     pub error: Option<String>,
 }
 
+/// 站点连通性探测：本地 CLI 能力与服务器版本/连通性分开表达。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SiteProbe {
+    pub site_id: String,
+    pub cli: CliProbe,
+    /// 通过一次只读执行列表请求证明账号/站点可用；不代表所有权限。
+    pub server_contact_ok: bool,
+    pub execution_count: usize,
+    /// 服务器版本未由 CLI 暴露时保持配置值，不假装已探测。
+    pub server_version: Option<String>,
+    pub error: Option<String>,
+}
+
 /// 站点配置。`profile_ref` 只是官方 CLI 的账号引用（`--profile`），
 /// 本应用不保存密码；`base_url` 用于展示与打开禅道页面。
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -31,6 +44,8 @@ pub struct SiteConfig {
     pub profile_ref: Option<String>,
     pub account: Option<String>,
     pub display_name: Option<String>,
+    /// 站点时区（IANA 名或固定偏移），默认 Asia/Shanghai；用于归一化禅道日期。
+    pub timezone: String,
     pub server_version: Option<String>,
     pub cli_version: Option<String>,
     pub capabilities: Vec<String>,
@@ -48,6 +63,8 @@ pub struct IntegrationSiteInput {
     pub profile_ref: Option<String>,
     pub account: Option<String>,
     pub display_name: Option<String>,
+    /// 站点时区；留空按 Asia/Shanghai。
+    pub timezone: Option<String>,
     #[serde(default)]
     pub execution_ids: Vec<i64>,
     pub history_days: Option<i64>,
@@ -78,6 +95,9 @@ pub struct SyncInput {
     pub scope_id: Option<String>,
     /// "full"（默认，重新分页扫描）或 "incremental"（仅在站点确认支持修改时间过滤时）。
     pub mode: Option<String>,
+    /// MCP 写操作必须携带的空间绑定。
+    pub data_space_id: Option<String>,
+    pub expected_generation: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -94,6 +114,12 @@ pub struct SyncOutcome {
     pub tasks_created: u64,
     pub tasks_updated: u64,
     pub tasks_skipped: u64,
+    /// 远端终态/快照变化但本地任务未变的条数（例如暂停、取消、隐藏）。
+    #[serde(default)]
+    pub snapshot_updates: u64,
+    /// 时间解析等问题；不会静默忽略。
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub complete: bool,
     pub last_error: Option<String>,
     pub started_at: String,
@@ -143,6 +169,9 @@ pub struct RemoteTaskData {
     pub closed_reason: Option<String>,
     pub assigned_to: Option<String>,
     pub opened_by: Option<String>,
+    pub finished_by: Option<String>,
+    pub closed_by: Option<String>,
+    pub canceled_by: Option<String>,
     pub execution_id: Option<i64>,
     pub project_id: Option<i64>,
     pub story_id: Option<i64>,
@@ -347,6 +376,7 @@ pub struct PublishInput {
     pub preview_hash: String,
     pub idempotency_key: String,
     pub data_space_id: Option<String>,
+    pub expected_generation: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -376,6 +406,8 @@ pub struct BindRemoteTaskInput {
     pub expected_revision: Option<i64>,
     /// 可选：把某个 unknown 的发布操作接到这次核实上。
     pub operation_id: Option<String>,
+    pub data_space_id: Option<String>,
+    pub expected_generation: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -403,8 +435,42 @@ pub struct OperationInfo {
     pub retryable: bool,
     pub next_action: Option<String>,
     pub result: Option<Value>,
+    /// unknown 被人工确认“未创建”并解除的时间/操作者/原因。
+    #[serde(default)]
+    pub resolved_at: Option<String>,
+    #[serde(default)]
+    pub resolved_by: Option<String>,
+    #[serde(default)]
+    pub resolution_reason: Option<String>,
+    /// 本操作取代的旧操作（重新发布时保留操作链）。
+    #[serde(default)]
+    pub supersedes_operation_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// 人工确认 unknown 发布操作“未创建”并解除。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResolveUnknownOperationInput {
+    pub operation_id: String,
+    /// MCP 写操作必须携带；Tauri 页面可省略并使用当前空间。
+    pub data_space_id: Option<String>,
+    pub expected_generation: Option<u64>,
+    /// 可选：同时校验任务 revision，避免误解其他任务的操作。
+    pub expected_revision: Option<i64>,
+    /// 必须明确确认已核查、远端未创建。
+    pub confirmed_not_created: bool,
+    pub reason: String,
+    /// 操作者标识（页面/客户端），用于审计。
+    pub actor: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResolveUnknownOperationResult {
+    pub operation: OperationInfo,
+    pub task_id: String,
+    pub status: String,
+    pub next_action: String,
 }
 
 /// 站点 + 范围的整体配置（设置页一次读取）。
@@ -424,6 +490,30 @@ pub struct IntegrationSummary {
     pub last_error: Option<String>,
 }
 
+/// MCP 写权限按用途分开，默认全关。旧版单一 `allow_write` 不能迁移成
+/// “允许所有远端写”。
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct McpPermissions {
+    #[serde(default)]
+    pub tasks_write_local: bool,
+    #[serde(default)]
+    pub sync_run: bool,
+    #[serde(default)]
+    pub zentao_publish: bool,
+    #[serde(default)]
+    pub resolve_unknown: bool,
+}
+
+impl McpPermissions {
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    pub fn any(&self) -> bool {
+        self.tasks_write_local || self.sync_run || self.zentao_publish || self.resolve_unknown
+    }
+}
+
 /// MCP 暴露的应用信息。刻意不返回完整私人路径或任何凭据。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppInfo {
@@ -436,6 +526,6 @@ pub struct AppInfo {
     pub sync: SyncStatus,
     pub integration: IntegrationSummary,
     pub mcp_enabled: bool,
-    pub allow_write: bool,
+    pub permissions: McpPermissions,
     pub capabilities: Vec<String>,
 }

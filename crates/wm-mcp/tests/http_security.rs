@@ -19,14 +19,25 @@ fn setup() -> (Arc<WorkManagerService>, PathBuf) {
     let service = Arc::new(WorkManagerService::open(&db, adapter).unwrap());
     service.set_mcp_config(McpRuntimeConfig {
         enabled: true,
-        allow_write: false,
+        permissions: todo_core::McpPermissions::none(),
         url: None,
         token_configured: true,
+        instance_id: None,
     });
     (service, db)
 }
 
 fn request(port: u16, host: &str, auth: Option<&str>, origin: Option<&str>) -> String {
+    request_with_version(port, host, auth, origin, None)
+}
+
+fn request_with_version(
+    port: u16,
+    host: &str,
+    auth: Option<&str>,
+    origin: Option<&str>,
+    protocol_version: Option<&str>,
+) -> String {
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#;
     let mut req = format!(
         "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -37,6 +48,9 @@ fn request(port: u16, host: &str, auth: Option<&str>, origin: Option<&str>) -> S
     }
     if let Some(origin) = origin {
         req.push_str(&format!("Origin: {origin}\r\n"));
+    }
+    if let Some(version) = protocol_version {
+        req.push_str(&format!("MCP-Protocol-Version: {version}\r\n"));
     }
     req.push_str("\r\n");
     req.push_str(body);
@@ -86,6 +100,19 @@ fn http_transport_requires_token_and_loopback_origin() {
     );
     assert!(ok.starts_with("HTTP/1.1 200"), "合法请求应 200: {ok}");
     assert!(ok.contains("\"jsonrpc\":\"2.0\""));
+
+    let bad_version =
+        request_with_version(port, &host, Some("secret-token"), None, Some("9999-01-01"));
+    assert!(
+        bad_version.starts_with("HTTP/1.1 400"),
+        "无效 MCP-Protocol-Version 应 400: {bad_version}"
+    );
+    let good_version =
+        request_with_version(port, &host, Some("secret-token"), None, Some("2025-11-25"));
+    assert!(
+        good_version.starts_with("HTTP/1.1 200"),
+        "受支持的版本应 200: {good_version}"
+    );
 
     shutdown.store(true, Ordering::SeqCst);
     let _ = server.join();

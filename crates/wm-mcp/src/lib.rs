@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use todo_core::WorkManagerService;
 
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
 pub struct McpHandler {
@@ -91,7 +91,7 @@ impl McpHandler {
             "initialize" => Ok(self.initialize(&params)),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({
-                "tools": tools::tool_definitions(self.service.mcp_config().allow_write)
+                "tools": tools::tool_definitions(&self.service.mcp_config().permissions)
             })),
             "tools/call" => self.tools_call(&params),
             other => Err((-32601, format!("未知方法：{other}"))),
@@ -123,7 +123,7 @@ impl McpHandler {
                 "title": "lizl 待办管理",
                 "version": self.server_version
             },
-            "instructions": "这是本机 lizl 工作管理应用的应用 MCP。应用必须正在运行；所有请求可携带 data_space_id（先调用 wm_app_info 获取）。默认只读，写工具需要用户在应用设置中明确授予写权限。同步不是实时事件：关闭应用后不会继续同步。"
+            "instructions": "这是本机 lizl 工作管理应用的应用 MCP。应用必须正在运行；写工具必须携带 data_space_id 与 expected_generation（先调用 wm_app_info 获取），读工具可省略但会返回当前身份。默认只读，写权限按用途在应用设置中分别授予。同步不是实时事件：关闭应用后不会继续同步。"
         })
     }
 

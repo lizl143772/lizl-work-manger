@@ -9,12 +9,18 @@ fn main() {
                     std::env::set_var("WM_MCP_CONFIG", path);
                 }
             }
+            "--instance" => {
+                if let Some(id) = args.next() {
+                    std::env::set_var("WM_MCP_INSTANCE", id);
+                }
+            }
             "--help" | "-h" => {
                 eprintln!(
                     "work-manager-mcp：lizl 工作管理应用 MCP 的 stdio 桥。\n\
                      不打开数据库；通过本机 loopback HTTP 连接正在运行的应用。\n\
-                     配置：环境变量 WM_MCP_URL + WM_MCP_TOKEN，或 WM_MCP_CONFIG 指向 mcp.json，\n\
-                     默认 %APPDATA%\\com.lizl.workmanager\\mcp.json。"
+                     配置：WM_MCP_URL + WM_MCP_TOKEN，或 WM_MCP_CONFIG 指向实例/旧版 mcp.json，\n\
+                     或 WM_MCP_INSTANCE 选择实例；默认读取 %APPDATA%\\com.lizl.workmanager\\mcp.json 索引。\n\
+                     多个存活实例时必须用 --instance 或 --config 明确选择。"
                 );
                 return;
             }

@@ -2,6 +2,7 @@
 //! 测试使用 fake 实现；服务层只依赖这个 trait。
 
 pub mod fake;
+pub mod time;
 pub mod zentao;
 
 use serde::{Deserialize, Serialize};
@@ -54,11 +55,22 @@ pub trait ZenTaoAdapter: Send + Sync {
     /// 探测 CLI 是否可用、版本与离线 help 证明的能力。
     fn probe(&self) -> Result<CliProbe, AdapterError>;
 
-    /// 分页获取“指派给我”的顶层任务。适配器负责完整解析 JSON 包装与分页元数据。
+    /// 分页获取“指派给我”的任务（保留给按“我的”tab 的补充路径）。
     fn list_my_tasks(
         &self,
         site: &SiteConfig,
         scope: &SyncScope,
+        page: u32,
+        page_size: u32,
+    ) -> Result<RemoteTaskPage, AdapterError>;
+
+    /// 按指定执行分页获取**全部状态**的任务（`task list --browse-type all`）。
+    /// 同步用它保证已映射任务即使被改指派/关闭/取消仍能持续观察；
+    /// 新导入是否属于“本人相关”由服务层过滤。
+    fn list_execution_tasks(
+        &self,
+        site: &SiteConfig,
+        execution_id: i64,
         page: u32,
         page_size: u32,
     ) -> Result<RemoteTaskPage, AdapterError>;

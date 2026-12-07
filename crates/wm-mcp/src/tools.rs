@@ -35,7 +35,7 @@ impl RpcError {
     }
 }
 
-pub fn tool_definitions(allow_write: bool) -> Value {
+pub fn tool_definitions(permissions: &todo_core::McpPermissions) -> Value {
     let mut tools = vec![
         read_tool(
             "wm_app_info",
@@ -81,7 +81,9 @@ pub fn tool_definitions(allow_write: bool) -> Value {
             json!({"type":"object","properties":{
                 "data_space_id":{"type":"string"},
                 "task_id":{"type":"string"},
-                "include_description":{"type":"boolean"}
+                "include_description":{"type":"boolean"},
+                "max_description_chars":{"type":"integer","minimum":1,"maximum":50000},
+                "description_offset":{"type":"integer","minimum":0}
             },"required":["task_id"]}),
         ),
         read_tool(
@@ -139,28 +141,30 @@ pub fn tool_definitions(allow_write: bool) -> Value {
         ),
     ];
 
-    if allow_write {
+    if permissions.tasks_write_local {
         tools.push(write_tool(
             "wm_create_task",
             "创建本地任务",
-            "创建本地草稿（离线可用）。idempotency_key 相同的重复调用返回同一任务；不同内容返回 IDEMPOTENCY_CONFLICT。",
+            "创建本地草稿（离线可用）。必须携带 data_space_id + expected_generation。idempotency_key 相同的重复调用返回同一任务；不同内容返回 IDEMPOTENCY_CONFLICT。",
             json!({"type":"object","properties":{
                 "data_space_id":{"type":"string"},
+                "expected_generation":{"type":"integer","minimum":1},
                 "title":{"type":"string"},
                 "project_id":{"type":"string"},
                 "description":{"type":"string"},
                 "priority":{"type":"integer","minimum":0,"maximum":3},
                 "parent_id":{"type":"string"},
                 "idempotency_key":{"type":"string"}
-            },"required":["title"]}),
+            },"required":["data_space_id","expected_generation","title"]}),
             false,
         ));
         tools.push(write_tool(
             "wm_update_task",
             "更新本地任务",
-            "按 expected_revision 做乐观并发更新；null 表示清空，缺省表示不修改。",
+            "必须携带 data_space_id + expected_generation。按 expected_revision 做乐观并发更新；null 表示清空，缺省表示不修改。",
             json!({"type":"object","properties":{
                 "data_space_id":{"type":"string"},
+                "expected_generation":{"type":"integer","minimum":1},
                 "task_id":{"type":"string"},
                 "expected_revision":{"type":"integer"},
                 "title":{"type":["string","null"]},
@@ -171,45 +175,72 @@ pub fn tool_definitions(allow_write: bool) -> Value {
                 "time_spent":{"type":["integer","null"]},
                 "personal_note":{"type":["string","null"]},
                 "idempotency_key":{"type":"string"}
-            },"required":["task_id"]}),
+            },"required":["data_space_id","expected_generation","task_id"]}),
             false,
         ));
+    }
+
+    if permissions.sync_run {
+        tools.push(write_tool(
+            "wm_sync_now",
+            "立即同步",
+            "按站点/范围执行完整分页扫描。必须携带 data_space_id + expected_generation。",
+            json!({"type":"object","properties":{
+                "data_space_id":{"type":"string"},
+                "expected_generation":{"type":"integer","minimum":1},
+                "site_id":{"type":"string"},
+                "scope_id":{"type":"string"},
+                "mode":{"type":"string","enum":["full"]}
+            },"required":["data_space_id","expected_generation"]}),
+            false,
+        ));
+    }
+
+    if permissions.zentao_publish {
         tools.push(write_tool(
             "wm_publish_task",
             "发布任务到禅道",
-            "确认发布预览并持久化 outbox，创建后 GET 核验并回填编号/链接。结果未知时返回 REMOTE_RESULT_UNKNOWN，必须先核查或绑定，不能盲目补发。",
+            "确认发布预览并持久化 outbox，创建后 GET 核验并回填编号/链接。必须携带 data_space_id + expected_generation。结果未知时返回 REMOTE_RESULT_UNKNOWN；确认未创建后先调用 wm_resolve_unknown_operation 解除，再重新预览发布。",
             json!({"type":"object","properties":{
                 "data_space_id":{"type":"string"},
+                "expected_generation":{"type":"integer","minimum":1},
                 "preview_id":{"type":"string"},
                 "preview_hash":{"type":"string"},
                 "idempotency_key":{"type":"string"}
-            },"required":["preview_id","preview_hash","idempotency_key"]}),
+            },"required":["data_space_id","expected_generation","preview_id","preview_hash","idempotency_key"]}),
             false,
         ));
         tools.push(write_tool(
             "wm_bind_remote_task",
             "绑定已有远端任务",
-            "先 GET 核验远端任务存在，再绑定到本地任务；可同时把 unknown 的原发布操作接回。不会创建远端任务。",
+            "先 GET 核验远端任务存在，再绑定到本地任务；可同时把 unknown 的原发布操作接回。必须携带 data_space_id + expected_generation。不会创建远端任务。",
             json!({"type":"object","properties":{
                 "data_space_id":{"type":"string"},
+                "expected_generation":{"type":"integer","minimum":1},
                 "task_id":{"type":"string"},
                 "site_id":{"type":"string"},
                 "remote_id":{"type":"string"},
                 "expected_revision":{"type":"integer"},
                 "operation_id":{"type":"string"}
-            },"required":["task_id","site_id","remote_id"]}),
+            },"required":["data_space_id","expected_generation","task_id","site_id","remote_id"]}),
             false,
         ));
+    }
+
+    if permissions.resolve_unknown {
         tools.push(write_tool(
-            "wm_sync_now",
-            "立即同步",
-            "按站点/范围执行完整分页扫描。会修改本地镜像，因此需要本地写权限。",
+            "wm_resolve_unknown_operation",
+            "解除未知发布操作",
+            "仅在人工核查并确认远端**未创建**后使用。将 unknown 操作标记为 resolved（保留原操作与审计），之后可重新预览发布。必须携带 data_space_id + expected_generation、confirmed_not_created=true 和非空原因；不会自动把“查不到”当作不存在。",
             json!({"type":"object","properties":{
                 "data_space_id":{"type":"string"},
-                "site_id":{"type":"string"},
-                "scope_id":{"type":"string"},
-                "mode":{"type":"string","enum":["full"]}
-            }}),
+                "expected_generation":{"type":"integer","minimum":1},
+                "operation_id":{"type":"string"},
+                "expected_revision":{"type":"integer"},
+                "confirmed_not_created":{"type":"boolean"},
+                "reason":{"type":"string"},
+                "actor":{"type":"string"}
+            },"required":["data_space_id","expected_generation","operation_id","expected_revision","confirmed_not_created","reason"]}),
             false,
         ));
     }
@@ -262,28 +293,51 @@ pub struct ToolCall {
 
 pub fn call_tool(handler: &McpHandler, call: ToolCall) -> Result<Value, RpcError> {
     let service = handler.service();
-    let allow_write = service.mcp_config().allow_write;
     let args = call.arguments.clone();
+    let permissions = service.mcp_config().permissions;
+    let data_space_id = get_str(&args, "data_space_id");
+    let expected_generation = get_u64(&args, "expected_generation");
 
-    let is_write = matches!(
-        call.name.as_str(),
-        "wm_create_task"
-            | "wm_update_task"
-            | "wm_publish_task"
-            | "wm_bind_remote_task"
-            | "wm_sync_now"
-    );
-    if is_write && !allow_write {
-        return Err(RpcError {
-            code: -32003,
-            message: "MCP 当前为只读模式：请在应用设置的「AI 接入 / MCP」中明确授予写权限".into(),
-        });
+    // 读请求可省略绑定；若提供则必须与当前空间/generation 一致。
+    if let Err(err) =
+        service.validate_optional_binding(data_space_id.as_deref(), expected_generation)
+    {
+        return Ok(tool_error(service, err));
     }
 
-    // data_space_id 若提供则必须与当前一致；切库后旧请求被拒绝。
-    if let Some(space) = get_str(&args, "data_space_id") {
-        if space != service.snapshot().space_id {
-            let err = ServiceError::data_space_changed("data_space_id 与当前数据空间不一致");
+    let (is_write, allowed, permission_name) = match call.name.as_str() {
+        "wm_create_task" | "wm_update_task" => (
+            true,
+            permissions.tasks_write_local,
+            "tasks:write_local（本地任务写）",
+        ),
+        "wm_sync_now" => (true, permissions.sync_run, "sync:run（同步执行）"),
+        "wm_publish_task" | "wm_bind_remote_task" => (
+            true,
+            permissions.zentao_publish,
+            "zentao:publish（禅道发布/绑定）",
+        ),
+        "wm_resolve_unknown_operation" => (
+            true,
+            permissions.resolve_unknown,
+            "zentao:resolve_unknown（解除未知发布操作）",
+        ),
+        _ => (false, true, ""),
+    };
+    if is_write && !allowed {
+        return Ok(tool_error(
+            service,
+            ServiceError::forbidden(format!(
+                "MCP 未授予「{}」权限；请在应用设置的「AI 接入 / MCP」中按用途单独开启",
+                permission_name
+            )),
+        ));
+    }
+    // 所有写工具都必须携带 data_space_id + expected_generation；缺省拒绝。
+    if is_write {
+        if let Err(err) =
+            service.require_write_binding(data_space_id.as_deref(), expected_generation)
+        {
             return Ok(tool_error(service, err));
         }
     }
@@ -293,15 +347,11 @@ pub fn call_tool(handler: &McpHandler, call: ToolCall) -> Result<Value, RpcError
             tool_ok(
                 serde_json::to_value(&v).unwrap_or(Value::Null),
                 &format!(
-                    "数据空间 {}（generation {}），同步最后成功：{}，MCP 写权限：{}。",
+                    "数据空间 {}（generation {}），同步最后成功：{}；MCP 权限：{}。",
                     v.data_space_id,
                     v.generation,
                     v.sync.last_success_at.as_deref().unwrap_or("尚未同步"),
-                    if v.allow_write {
-                        "已授予"
-                    } else {
-                        "未授予"
-                    }
+                    describe_permissions(&v.permissions)
                 ),
             )
         }),
@@ -312,16 +362,84 @@ pub fn call_tool(handler: &McpHandler, call: ToolCall) -> Result<Value, RpcError
         "wm_get_zentao_context" => get_context(handler, &args),
         "wm_prepare_publish" => prepare_publish(handler, &args),
         "wm_get_operation" => get_operation(handler, &args),
-        "wm_create_task" => create_task(handler, &args),
-        "wm_update_task" => update_task(handler, &args),
-        "wm_publish_task" => publish_task(handler, &args),
-        "wm_bind_remote_task" => bind_remote_task(handler, &args),
-        "wm_sync_now" => sync_now(handler, &args),
+        "wm_create_task" => create_task(
+            handler,
+            &args,
+            data_space_id.as_deref(),
+            expected_generation,
+        ),
+        "wm_update_task" => update_task(
+            handler,
+            &args,
+            data_space_id.as_deref(),
+            expected_generation,
+        ),
+        "wm_publish_task" => publish_task(
+            handler,
+            &args,
+            data_space_id.as_deref(),
+            expected_generation,
+        ),
+        "wm_bind_remote_task" => bind_remote_task(
+            handler,
+            &args,
+            data_space_id.as_deref(),
+            expected_generation,
+        ),
+        "wm_sync_now" => sync_now(
+            handler,
+            &args,
+            data_space_id.as_deref(),
+            expected_generation,
+        ),
+        "wm_resolve_unknown_operation" => resolve_unknown(
+            handler,
+            &args,
+            data_space_id.as_deref(),
+            expected_generation,
+        ),
         other => return Err(RpcError::unknown_tool(other)),
     };
     match result {
-        Ok(v) => Ok(v),
-        Err(e) => Ok(tool_error(service, e)),
+        Ok(mut value) => {
+            attach_identity(&mut value, service);
+            Ok(value)
+        }
+        Err(err) => Ok(tool_error(service, err)),
+    }
+}
+
+fn describe_permissions(p: &todo_core::McpPermissions) -> String {
+    let mut parts = Vec::new();
+    if p.tasks_write_local {
+        parts.push("本地任务写");
+    }
+    if p.sync_run {
+        parts.push("同步执行");
+    }
+    if p.zentao_publish {
+        parts.push("禅道发布/绑定");
+    }
+    if p.resolve_unknown {
+        parts.push("解除未知操作");
+    }
+    if parts.is_empty() {
+        "只读".into()
+    } else {
+        parts.join("、")
+    }
+}
+
+fn attach_identity(value: &mut Value, service: &Arc<WorkManagerService>) {
+    let (space_id, generation) = service.space_identity();
+    if let Some(obj) = value
+        .get_mut("structuredContent")
+        .and_then(|v| v.as_object_mut())
+    {
+        obj.entry("data_space_id")
+            .or_insert_with(|| Value::String(space_id));
+        obj.entry("generation")
+            .or_insert_with(|| Value::from(generation));
     }
 }
 
@@ -445,15 +563,52 @@ fn get_task(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
     let task_id =
         get_str(args, "task_id").ok_or_else(|| ServiceError::validation("缺少 task_id"))?;
     let include_description = get_bool(args, "include_description").unwrap_or(false);
-    let task = service.get_task(&task_id, include_description)?;
+    let max_chars = get_u32(args, "max_description_chars")
+        .unwrap_or(8000)
+        .clamp(1, 50_000);
+    let offset = get_u32(args, "description_offset").unwrap_or(0) as usize;
+
+    let mut task = service.get_task(&task_id, include_description)?;
     let revision = task.revision;
+    let mut description_meta = Value::Null;
+    if include_description {
+        if let Some(description) = task.description.take() {
+            let total = description.chars().count();
+            let start = offset.min(total);
+            let slice: String = description
+                .chars()
+                .skip(start)
+                .take(max_chars as usize)
+                .collect();
+            let returned = slice.chars().count();
+            let next = start + returned;
+            let has_more = next < total;
+            task.description = Some(slice);
+            description_meta = json!({
+                "description_total_chars": total,
+                "description_offset": start,
+                "description_returned_chars": returned,
+                "description_has_more": has_more,
+                "next_description_offset": if has_more { Some(next) } else { None }
+            });
+        }
+    }
+
     let text = format!(
-        "任务「{}」，状态 {}，revision {}。",
+        "任务「{}」，状态 {}，revision {}{}。",
         task.title,
         task.status.to_string(),
-        revision
+        revision,
+        if description_meta.is_null() {
+            String::new()
+        } else {
+            "；正文已按大小限制返回，可用 description_offset 继续读取".to_string()
+        }
     );
-    Ok(tool_ok(json!({"task": task, "revision": revision}), &text))
+    Ok(tool_ok(
+        json!({"task": task, "revision": revision, "description_meta": description_meta}),
+        &text,
+    ))
 }
 
 fn list_subtasks(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
@@ -543,7 +698,12 @@ fn get_operation(handler: &McpHandler, args: &Value) -> Result<Value, ServiceErr
 
 // ---------- 写工具 ----------
 
-fn create_task(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
+fn create_task(
+    handler: &McpHandler,
+    args: &Value,
+    data_space_id: Option<&str>,
+    expected_generation: Option<u64>,
+) -> Result<Value, ServiceError> {
     let service = handler.service();
     let title = get_str(args, "title").ok_or_else(|| ServiceError::validation("缺少 title"))?;
     let input = CreateTaskInput {
@@ -553,24 +713,45 @@ fn create_task(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError
         priority: get_u32(args, "priority").map(|v| v.min(3) as u8),
         parent_id: get_str(args, "parent_id"),
     };
-    let task = service.create_task(input, get_str(args, "idempotency_key"))?;
+    let task = service.create_task_checked(
+        input,
+        get_str(args, "idempotency_key"),
+        data_space_id,
+        expected_generation,
+    )?;
     let revision = task.revision;
     let text = format!("已在本地创建任务「{}」（{}）。", task.title, task.id);
     Ok(tool_ok(json!({"task": task, "revision": revision}), &text))
 }
 
-fn update_task(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
+fn update_task(
+    handler: &McpHandler,
+    args: &Value,
+    data_space_id: Option<&str>,
+    expected_generation: Option<u64>,
+) -> Result<Value, ServiceError> {
     let service = handler.service();
     let task_id =
         get_str(args, "task_id").ok_or_else(|| ServiceError::validation("缺少 task_id"))?;
     let input = parse_task_update(args);
-    let task = service.update_task_idempotent(&task_id, input, get_str(args, "idempotency_key"))?;
+    let task = service.update_task_idempotent_checked(
+        &task_id,
+        input,
+        get_str(args, "idempotency_key"),
+        data_space_id,
+        expected_generation,
+    )?;
     let revision = task.revision;
     let text = format!("已更新任务「{}」，revision {}。", task.title, revision);
     Ok(tool_ok(json!({"task": task, "revision": revision}), &text))
 }
 
-fn publish_task(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
+fn publish_task(
+    handler: &McpHandler,
+    args: &Value,
+    data_space_id: Option<&str>,
+    expected_generation: Option<u64>,
+) -> Result<Value, ServiceError> {
     let service = handler.service();
     let input = PublishInput {
         preview_id: get_str(args, "preview_id")
@@ -579,13 +760,13 @@ fn publish_task(handler: &McpHandler, args: &Value) -> Result<Value, ServiceErro
             .ok_or_else(|| ServiceError::validation("缺少 preview_hash"))?,
         idempotency_key: get_str(args, "idempotency_key")
             .ok_or_else(|| ServiceError::validation("缺少 idempotency_key"))?,
-        data_space_id: get_str(args, "data_space_id"),
+        data_space_id: data_space_id.map(|s| s.to_string()),
+        expected_generation,
     };
     let result = service.publish_task(input)?;
     let structured = serde_json::to_value(&result).unwrap_or(Value::Null);
     match result.status.as_str() {
-        "succeeded" => Ok(tool_ok(structured, &result.message)),
-        "pending" => Ok(tool_ok(structured, &result.message)),
+        "succeeded" | "pending" => Ok(tool_ok(structured, &result.message)),
         "unknown" => Ok(tool_error_with(
             service,
             ServiceError::new("REMOTE_RESULT_UNKNOWN", result.message.clone())
@@ -598,6 +779,13 @@ fn publish_task(handler: &McpHandler, args: &Value) -> Result<Value, ServiceErro
                 ),
             structured,
         )),
+        "resolved" => Ok(tool_error_with(
+            service,
+            ServiceError::new("OPERATION_RESOLVED", result.message.clone())
+                .operation(result.operation_id.clone())
+                .next("prepare_new_preview"),
+            structured,
+        )),
         _ => Ok(tool_error_with(
             service,
             ServiceError::new("REMOTE_CREATE_FAILED", result.message.clone())
@@ -608,7 +796,12 @@ fn publish_task(handler: &McpHandler, args: &Value) -> Result<Value, ServiceErro
     }
 }
 
-fn bind_remote_task(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
+fn bind_remote_task(
+    handler: &McpHandler,
+    args: &Value,
+    data_space_id: Option<&str>,
+    expected_generation: Option<u64>,
+) -> Result<Value, ServiceError> {
     let service = handler.service();
     let input = BindRemoteTaskInput {
         task_id: get_str(args, "task_id")
@@ -619,6 +812,8 @@ fn bind_remote_task(handler: &McpHandler, args: &Value) -> Result<Value, Service
             .ok_or_else(|| ServiceError::validation("缺少 remote_id"))?,
         expected_revision: get_i64(args, "expected_revision"),
         operation_id: get_str(args, "operation_id"),
+        data_space_id: data_space_id.map(|s| s.to_string()),
+        expected_generation,
     };
     let result = service.bind_remote_task(input)?;
     let text = format!(
@@ -631,17 +826,24 @@ fn bind_remote_task(handler: &McpHandler, args: &Value) -> Result<Value, Service
     ))
 }
 
-fn sync_now(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
+fn sync_now(
+    handler: &McpHandler,
+    args: &Value,
+    data_space_id: Option<&str>,
+    expected_generation: Option<u64>,
+) -> Result<Value, ServiceError> {
     let service = handler.service();
     let input = SyncInput {
         site_id: get_str(args, "site_id"),
         scope_id: get_str(args, "scope_id"),
         mode: get_str(args, "mode"),
+        data_space_id: data_space_id.map(|s| s.to_string()),
+        expected_generation,
     };
     let outcome = service.sync_now(input)?;
     let structured = serde_json::to_value(&outcome).unwrap_or(Value::Null);
     let text = format!(
-        "同步{}：共 {} 页，看到 {} 条，新增 {}，更新 {}，跳过 {}。{}",
+        "同步{}：共 {} 页，看到 {} 条，新增 {}，更新 {}，快照变化 {}，跳过 {}。{}",
         match outcome.state.as_str() {
             "succeeded" => "成功",
             "partial" => "部分成功",
@@ -651,6 +853,7 @@ fn sync_now(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
         outcome.tasks_seen,
         outcome.tasks_created,
         outcome.tasks_updated,
+        outcome.snapshot_updates,
         outcome.tasks_skipped,
         outcome.last_error.clone().unwrap_or_default()
     );
@@ -674,6 +877,37 @@ fn sync_now(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
             structured,
         ))
     }
+}
+
+fn resolve_unknown(
+    handler: &McpHandler,
+    args: &Value,
+    data_space_id: Option<&str>,
+    expected_generation: Option<u64>,
+) -> Result<Value, ServiceError> {
+    let service = handler.service();
+    let input =
+        todo_core::ResolveUnknownOperationInput {
+            operation_id: get_str(args, "operation_id")
+                .ok_or_else(|| ServiceError::validation("缺少 operation_id"))?,
+            data_space_id: data_space_id.map(|s| s.to_string()),
+            expected_generation,
+            expected_revision: Some(get_i64(args, "expected_revision").ok_or_else(|| {
+                ServiceError::validation("解除 unknown 必须携带 expected_revision")
+            })?),
+            confirmed_not_created: get_bool(args, "confirmed_not_created").unwrap_or(false),
+            reason: get_str(args, "reason").unwrap_or_default(),
+            actor: get_str(args, "actor").or_else(|| Some("mcp-client".into())),
+        };
+    let result = service.resolve_unknown_operation(input)?;
+    let text = format!(
+        "操作 {} 已解除为 resolved；原操作与原因已保留。请重新预览并发布（会生成新操作链）。",
+        result.operation.operation_id
+    );
+    Ok(tool_ok(
+        serde_json::to_value(&result).unwrap_or(Value::Null),
+        &text,
+    ))
 }
 
 // ---------- 参数解析 ----------
@@ -749,6 +983,17 @@ pub fn get_i64(args: &Value, key: &str) -> Option<i64> {
     args.get(key).and_then(|v| {
         v.as_i64()
             .or_else(|| v.as_u64().map(|x| x as i64))
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    })
+}
+
+pub fn get_u64(args: &Value, key: &str) -> Option<u64> {
+    args.get(key).and_then(|v| {
+        v.as_u64()
+            .or_else(|| {
+                v.as_i64()
+                    .and_then(|x| if x >= 0 { Some(x as u64) } else { None })
+            })
             .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
     })
 }

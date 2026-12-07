@@ -21,9 +21,10 @@ fn stdio_bridge_talks_to_loopback_http_mcp() {
     let service = Arc::new(WorkManagerService::open(&db, adapter).unwrap());
     service.set_mcp_config(McpRuntimeConfig {
         enabled: true,
-        allow_write: false,
+        permissions: todo_core::McpPermissions::none(),
         url: None,
         token_configured: true,
+        instance_id: None,
     });
 
     let handler = Arc::new(McpHandler::new(service.clone()));
@@ -97,7 +98,11 @@ fn stdio_bridge_talks_to_loopback_http_mcp() {
             "jsonrpc":"2.0","id":4,"method":"tools/call",
             "params":{"name":"wm_create_task","arguments":{"title":"不应创建"}}
         }));
-        assert_eq!(denied["error"]["code"], -32003);
+        assert_eq!(denied["result"]["isError"], true);
+        assert_eq!(
+            denied["result"]["structuredContent"]["error"]["code"],
+            "FORBIDDEN"
+        );
     }
 
     drop(stdin);

@@ -252,4 +252,6 @@ export interface AppInfo {
   schema_version: number;
   /** 启动时的提示信息，比如配置指向的库已不存在、回落到默认位置 */
   startup_notice: string | null;
+  /** 检测到的克隆库提示；不会自动修改任何库 */
+  clone_warning?: string | null;
 }

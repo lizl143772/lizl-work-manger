@@ -4,23 +4,32 @@ pub mod mcp_settings;
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauri::{Emitter, Manager, RunEvent};
 use todo_core::integrations::zentao::CliZenTaoAdapter;
-use todo_core::{McpRuntimeConfig, SyncInput, WorkManagerService};
+use todo_core::{McpPermissions, McpRuntimeConfig, SyncInput, WorkManagerService};
 use wm_mcp::McpHandler;
+
+use mcp_settings::InstanceEntry;
 
 pub struct McpRuntimeState {
     pub enabled: Arc<AtomicBool>,
-    pub allow_write: Arc<AtomicBool>,
+    /// 按用途分开的写权限；服务端每次工具调用都从 service.mcp_config 读取校验。
+    pub permissions: Arc<RwLock<McpPermissions>>,
     /// 只保存在本机，不通过命令返回明文。
     pub token: String,
     /// 实际监听的 (端口, URL)；端口被占用时会回落到临时端口。
     pub endpoint: Mutex<(u16, String)>,
     pub config_path: Option<PathBuf>,
+    pub instance_id: String,
+    pub app_mode: String,
+    pub timeout_secs: Arc<AtomicU64>,
+    pub legacy_allow_write_migrated: bool,
+    /// 本实例的注册信息；切库/心跳时更新。
+    pub entry: Arc<Mutex<InstanceEntry>>,
 }
 
 pub struct AppState {
@@ -29,6 +38,29 @@ pub struct AppState {
     pub startup_notice: Mutex<Option<String>>,
     pub mcp: Arc<McpRuntimeState>,
     pub mcp_shutdown: Arc<AtomicBool>,
+}
+
+pub(crate) fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 切库后立即刷新实例注册中的 data_space_id / 启用状态。
+pub fn refresh_mcp_instance(app: &tauri::AppHandle, state: &AppState) {
+    let (space_id, _) = state.service.space_identity();
+    let enabled = state.mcp.enabled.load(Ordering::SeqCst);
+    let (_port, url) = state.mcp.endpoint.lock().unwrap().clone();
+    let mut entry = state.mcp.entry.lock().unwrap();
+    entry.data_space_id = Some(space_id);
+    entry.enabled = enabled;
+    entry.url = url;
+    entry.timeout_secs = state.mcp.timeout_secs.load(Ordering::SeqCst);
+    let mut saved = entry.clone();
+    saved.last_seen = now_unix();
+    *entry = saved.clone();
+    let _ = mcp_settings::upsert_instance(app, &saved);
 }
 
 /// 默认数据库位置。
@@ -83,8 +115,13 @@ pub fn run() {
             }
 
             let adapter = Arc::new(CliZenTaoAdapter::new());
+            let registry_path = app
+                .path()
+                .app_config_dir()
+                .ok()
+                .map(|d| d.join("space-registry.json"));
             let service = Arc::new(
-                WorkManagerService::open(&db_path, adapter)
+                WorkManagerService::open_with_registry(&db_path, adapter, registry_path)
                     .expect("Failed to initialize work manager service"),
             );
 
@@ -94,52 +131,100 @@ pub fn run() {
                 let _ = handle.emit("wm:data-changed", reason.to_string());
             }));
 
-            let mcp_cfg = mcp_settings::load_or_create(app.handle());
+            let app_mode = if cfg!(debug_assertions) {
+                "development".to_string()
+            } else {
+                "release".to_string()
+            };
+            let prefs = mcp_settings::load_preferences(app.handle());
+            let token = mcp_settings::load_or_create_token(app.handle());
+            let instance_id = mcp_settings::new_instance_id(&app_mode);
+            let snap = service.snapshot();
+            let now = now_unix();
+
+            let entry = InstanceEntry {
+                instance_id: instance_id.clone(),
+                pid: std::process::id(),
+                app_mode: app_mode.clone(),
+                data_space_id: Some(snap.space_id.clone()),
+                url: String::new(),
+                enabled: prefs.enabled,
+                started_at: now,
+                last_seen: now,
+                timeout_secs: prefs.timeout_secs,
+                path: String::new(),
+            };
+            let entry_arc = Arc::new(Mutex::new(entry));
+
+            let enabled_flag = Arc::new(AtomicBool::new(prefs.enabled));
+            let permissions_arc = Arc::new(RwLock::new(prefs.permissions.clone()));
             let mcp_state = Arc::new(McpRuntimeState {
-                enabled: Arc::new(AtomicBool::new(mcp_cfg.enabled)),
-                allow_write: Arc::new(AtomicBool::new(mcp_cfg.allow_write)),
-                token: mcp_cfg.token.clone(),
-                endpoint: Mutex::new((mcp_cfg.port, mcp_cfg.url.clone())),
-                config_path: mcp_settings::config_file(app.handle()),
+                enabled: enabled_flag.clone(),
+                permissions: permissions_arc.clone(),
+                token: token.clone(),
+                endpoint: Mutex::new((prefs.preferred_port, String::new())),
+                config_path: mcp_settings::config_dir(app.handle()),
+                instance_id: instance_id.clone(),
+                app_mode: app_mode.clone(),
+                timeout_secs: Arc::new(AtomicU64::new(prefs.timeout_secs)),
+                legacy_allow_write_migrated: prefs.legacy_allow_write_migrated,
+                entry: entry_arc.clone(),
             });
 
             service.set_mcp_config(McpRuntimeConfig {
-                enabled: mcp_cfg.enabled,
-                allow_write: mcp_cfg.allow_write,
-                url: Some(mcp_cfg.url.clone()),
+                enabled: prefs.enabled,
+                permissions: prefs.permissions.clone(),
+                url: None,
                 token_configured: true,
+                instance_id: Some(instance_id.clone()),
             });
 
             let shutdown = Arc::new(AtomicBool::new(false));
             let handler = Arc::new(McpHandler::new(service.clone()));
             match wm_mcp::http::start(
                 handler,
-                mcp_cfg.token.clone(),
-                mcp_state.enabled.clone(),
+                token.clone(),
+                enabled_flag.clone(),
                 shutdown.clone(),
-                mcp_cfg.port,
+                prefs.preferred_port,
             ) {
                 Ok((port, _join)) => {
                     let url = format!("http://127.0.0.1:{}/mcp", port);
                     *mcp_state.endpoint.lock().unwrap() = (port, url.clone());
-                    let updated = mcp_settings::McpFileConfig {
-                        enabled: mcp_cfg.enabled,
-                        allow_write: mcp_cfg.allow_write,
-                        token: mcp_cfg.token.clone(),
-                        port,
-                        url: url.clone(),
-                    };
-                    let _ = mcp_settings::save(app.handle(), &updated);
+                    if let Ok(mut entry) = entry_arc.lock() {
+                        entry.url = url.clone();
+                        entry.last_seen = now_unix();
+                        let _ = mcp_settings::upsert_instance(app.handle(), &entry);
+                    }
                     service.set_mcp_config(McpRuntimeConfig {
-                        enabled: mcp_cfg.enabled,
-                        allow_write: mcp_cfg.allow_write,
+                        enabled: prefs.enabled,
+                        permissions: prefs.permissions.clone(),
                         url: Some(url),
                         token_configured: true,
+                        instance_id: Some(instance_id.clone()),
                     });
                 }
                 Err(e) => {
                     eprintln!("[wm-mcp] 无法启动 loopback MCP：{e}");
                 }
+            }
+
+            // 每 30 秒刷新实例心跳与当前数据空间，桥据此判断实例是否仍存活。
+            {
+                let hb_service = service.clone();
+                let hb_entry = entry_arc.clone();
+                let hb_app = app.handle().clone();
+                let hb_enabled = enabled_flag.clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(Duration::from_secs(30));
+                    let (space_id, _) = hb_service.space_identity();
+                    if let Ok(mut entry) = hb_entry.lock() {
+                        entry.data_space_id = Some(space_id);
+                        entry.enabled = hb_enabled.load(Ordering::SeqCst);
+                        entry.last_seen = now_unix();
+                        mcp_settings::heartbeat(&hb_app, &entry);
+                    }
+                });
             }
 
             // 应用运行时每 5 分钟（可配置）同步一次；失败退避；单作业。
@@ -185,8 +270,10 @@ pub fn run() {
             commands::app_cmd::get_app_info,
             commands::app_cmd::set_db_path,
             commands::app_cmd::reset_db_path,
+            commands::app_cmd::regenerate_space_identity,
             commands::integration_cmd::get_integration_config,
             commands::integration_cmd::probe_zentao_cli,
+            commands::integration_cmd::probe_integration_site,
             commands::integration_cmd::create_integration_site,
             commands::integration_cmd::update_integration_site,
             commands::integration_cmd::delete_integration_site,
@@ -199,6 +286,7 @@ pub fn run() {
             commands::integration_cmd::bind_remote_task,
             commands::integration_cmd::list_operations,
             commands::integration_cmd::get_operation,
+            commands::integration_cmd::resolve_unknown_operation,
             commands::integration_cmd::get_service_app_info,
             commands::integration_cmd::get_mcp_status,
             commands::integration_cmd::set_mcp_config,
@@ -210,6 +298,7 @@ pub fn run() {
             if let RunEvent::Exit = event {
                 if let Some(state) = app_handle.try_state::<AppState>() {
                     state.mcp_shutdown.store(true, Ordering::SeqCst);
+                    mcp_settings::remove_instance(app_handle, &state.mcp.instance_id);
                 }
             }
         });
@@ -236,6 +325,8 @@ fn run_sync_scheduler(service: Arc<WorkManagerService>) {
             site_id: None,
             scope_id: Some(scope.id.clone()),
             mode: Some("full".into()),
+            data_space_id: None,
+            expected_generation: None,
         });
         match outcome {
             Ok(o) if o.state == "succeeded" => {
@@ -264,11 +355,12 @@ fn run_sync_scheduler(service: Arc<WorkManagerService>) {
 fn backoff(base: Duration, failures: u32) -> Duration {
     let multiplier = 1u64 << failures.min(4);
     let secs = (base.as_secs() * multiplier).min(1800).max(30);
-    // +/- 20% 抖动，避免多实例同时重试。
+    // ±20% 抖动，避免多实例同时重试（实际范围与注释一致）。
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
-        .unwrap_or(0) as u64;
-    let jitter = secs * (nanos % 41) / 100; // 0..=40%
-    Duration::from_secs(secs + jitter)
+        .unwrap_or(0) as i64;
+    let jitter_pct = (nanos % 41) - 20; // -20..=20
+    let adjusted = (secs as i64 + secs as i64 * jitter_pct / 100).max(30);
+    Duration::from_secs(adjusted as u64)
 }

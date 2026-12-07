@@ -232,6 +232,47 @@ impl ZenTaoAdapter for FakeAdapter {
             })
     }
 
+    fn list_execution_tasks(
+        &self,
+        _site: &SiteConfig,
+        execution_id: i64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<RemoteTaskPage, AdapterError> {
+        if let Some(hook) = self.list_hook.lock().unwrap().clone() {
+            hook(page);
+        }
+        if self.fail_pages.lock().unwrap().contains(&page) {
+            return Err(AdapterError::new(
+                "FAKE_PAGE_FAILED",
+                format!("fake 第 {} 页失败", page),
+            ));
+        }
+        let dup = *self.duplicate_page.lock().unwrap();
+        let effective = match dup {
+            Some((source, target)) if target == page => source,
+            _ => page,
+        };
+        let pages = self.pages.lock().unwrap();
+        let (mut items, total, has_more) =
+            if let Some(p) = pages.get(effective.saturating_sub(1) as usize) {
+                (p.items.clone(), p.total, p.has_more)
+            } else {
+                (Vec::new(), Some(0), false)
+            };
+        // 模拟 `task list --execution-id`：只返回该执行的任务。
+        items.retain(|t| t.execution_id == Some(execution_id));
+        Ok(RemoteTaskPage {
+            items,
+            page,
+            page_size,
+            total,
+            has_more,
+            truncated: false,
+            raw_meta: None,
+        })
+    }
+
     fn create_task(
         &self,
         _site: &SiteConfig,
@@ -258,6 +299,9 @@ impl ZenTaoAdapter for FakeAdapter {
                     closed_reason: None,
                     assigned_to: payload.assigned_to.clone(),
                     opened_by: Some("alice".into()),
+                    finished_by: None,
+                    closed_by: None,
+                    canceled_by: None,
                     execution_id: Some(payload.execution_id),
                     project_id: Some(1),
                     story_id: payload.story_id,
@@ -319,6 +363,9 @@ pub fn remote_task(id: &str, status: &str) -> RemoteTaskData {
         closed_reason: None,
         assigned_to: Some("alice".into()),
         opened_by: Some("alice".into()),
+        finished_by: None,
+        closed_by: None,
+        canceled_by: None,
         execution_id: Some(1),
         project_id: Some(1),
         story_id: None,

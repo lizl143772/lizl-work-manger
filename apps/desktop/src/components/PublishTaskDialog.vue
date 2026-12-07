@@ -135,7 +135,7 @@ async function publish() {
       uiStore.showMessage(`已发布到禅道 #${res.remote?.remote_id ?? ''}`, 'success');
       emit('published');
     } else if (res.status === 'unknown') {
-      uiStore.showMessage('远端结果未知，请先在禅道核查，再绑定已有编号，不要直接补发', 'error');
+      uiStore.showMessage('远端结果未知：请先核查；已创建则绑定已有编号，确认未创建则到同步中心解除后再重新预览发布', 'error');
     } else {
       uiStore.showMessage(res.message || '发布失败', 'error');
     }

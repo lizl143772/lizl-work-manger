@@ -17,6 +17,8 @@ pub struct AppInfo {
     pub schema_version: i32,
     /// 启动时的提示信息，比如配置指向的库已不存在、回落到默认位置
     pub startup_notice: Option<String>,
+    /// 检测到的克隆库提示；不会自动修改任何库。
+    pub clone_warning: Option<String>,
 }
 
 /// 汇总当前的数据库状态
@@ -28,6 +30,7 @@ fn app_info(state: &AppState, app: &AppHandle) -> CommandResult<AppInfo> {
         version: info.version,
         schema_version: info.schema_version,
         startup_notice: state.startup_notice.lock().unwrap().clone(),
+        clone_warning: info.clone_warning,
     })
 }
 
@@ -41,7 +44,12 @@ pub fn get_app_info(app: AppHandle, state: State<AppState>) -> CommandResult<App
 /// 流程：先校验路径 → 由领域服务打开新库并整体替换数据空间（generation +1）
 /// → 写入配置文件。写配置失败时切回原库并报错，保持可验证的原状态。
 #[tauri::command]
-pub fn set_db_path(app: AppHandle, state: State<AppState>, path: String) -> CommandResult<AppInfo> {
+pub fn set_db_path(
+    app: AppHandle,
+    state: State<AppState>,
+    path: String,
+    allow_clone_new_identity: Option<bool>,
+) -> CommandResult<AppInfo> {
     let raw = path.trim();
     if raw.is_empty() {
         return Err(CommandError {
@@ -83,10 +91,13 @@ pub fn set_db_path(app: AppHandle, state: State<AppState>, path: String) -> Comm
     }
 
     let previous = state.service.snapshot();
-    state.service.switch_db(&new_path)?;
+    state
+        .service
+        .switch_db_with_options(&new_path, allow_clone_new_identity.unwrap_or(false))?;
     if let Err(e) = config::save_db_path(&app, &new_path) {
         // 配置没写成功：切回原库，避免“运行在 B、下次启动 A”的割裂状态。
         let _ = state.service.switch_db(&previous.path);
+        crate::refresh_mcp_instance(&app, &state);
         return Err(CommandError {
             code: "STORAGE_ERROR".into(),
             message: e,
@@ -96,7 +107,16 @@ pub fn set_db_path(app: AppHandle, state: State<AppState>, path: String) -> Comm
         });
     }
     *state.startup_notice.lock().unwrap() = None;
+    crate::refresh_mcp_instance(&app, &state);
 
+    app_info(&state, &app)
+}
+
+/// 用户明确确认后，为当前克隆库生成新的数据空间身份。
+#[tauri::command]
+pub fn regenerate_space_identity(app: AppHandle, state: State<AppState>) -> CommandResult<AppInfo> {
+    state.service.regenerate_current_space_identity()?;
+    crate::refresh_mcp_instance(&app, &state);
     app_info(&state, &app)
 }
 
@@ -108,6 +128,7 @@ pub fn reset_db_path(app: AppHandle, state: State<AppState>) -> CommandResult<Ap
     state.service.switch_db(&fallback)?;
     if let Err(e) = config::save_db_path(&app, &fallback) {
         let _ = state.service.switch_db(&previous.path);
+        crate::refresh_mcp_instance(&app, &state);
         return Err(CommandError {
             code: "STORAGE_ERROR".into(),
             message: e,
@@ -117,6 +138,7 @@ pub fn reset_db_path(app: AppHandle, state: State<AppState>) -> CommandResult<Ap
         });
     }
     *state.startup_notice.lock().unwrap() = None;
+    crate::refresh_mcp_instance(&app, &state);
 
     app_info(&state, &app)
 }

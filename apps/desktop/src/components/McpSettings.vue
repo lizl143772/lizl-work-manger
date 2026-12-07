@@ -1,36 +1,67 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue';
+import type { McpPermissions } from '../types/integration';
 import { useIntegrationStore } from '../stores/integrationStore';
 import { useUiStore } from '../stores/uiStore';
-import { Bot, ShieldCheck, ShieldOff, Copy } from 'lucide-vue-next';
+import { Bot, ShieldCheck, ShieldOff, Copy, Layers } from 'lucide-vue-next';
 
 const integrationStore = useIntegrationStore();
 const uiStore = useUiStore();
 
 const enabled = ref(true);
-const allowWrite = ref(false);
+const timeoutSecs = ref(300);
+const permissions = ref<McpPermissions>({
+  tasks_write_local: false,
+  sync_run: false,
+  zentao_publish: false,
+  resolve_unknown: false,
+});
 const saving = ref(false);
 
 const status = computed(() => integrationStore.mcpStatus);
+const liveInstances = computed(() => status.value?.instances ?? []);
+
+const permissionRows: { key: keyof McpPermissions; label: string; hint: string }[] = [
+  {
+    key: 'tasks_write_local',
+    label: '本地任务写',
+    hint: '创建/更新本地任务；不涉及禅道远端。',
+  },
+  {
+    key: 'sync_run',
+    label: '同步执行',
+    hint: '触发完整同步扫描，会修改本地镜像。',
+  },
+  {
+    key: 'zentao_publish',
+    label: '禅道发布 / 绑定',
+    hint: '创建远端任务或绑定已有远端任务。',
+  },
+  {
+    key: 'resolve_unknown',
+    label: '解除未知发布操作',
+    hint: '人工确认远端未创建后解除 unknown；不会自动把“查不到”当不存在。',
+  },
+];
 
 onMounted(async () => {
   await integrationStore.loadMcp();
-  if (status.value) {
-    enabled.value = status.value.enabled;
-    allowWrite.value = status.value.allow_write;
-  }
+  applyStatus();
 });
 
-watch(status, (v) => {
-  if (!v) return;
-  enabled.value = v.enabled;
-  allowWrite.value = v.allow_write;
-});
+function applyStatus() {
+  if (!status.value) return;
+  enabled.value = status.value.enabled;
+  timeoutSecs.value = status.value.timeout_secs || 300;
+  permissions.value = { ...status.value.permissions };
+}
+
+watch(status, applyStatus);
 
 async function save() {
   saving.value = true;
   try {
-    await integrationStore.setMcp(enabled.value, allowWrite.value);
+    await integrationStore.setMcp(enabled.value, { ...permissions.value }, timeoutSecs.value);
     uiStore.showMessage('MCP 设置已保存', 'success');
   } catch (e: any) {
     uiStore.showMessage(e.message || '保存失败', 'error');
@@ -40,15 +71,16 @@ async function save() {
 }
 
 const stdioConfig = computed(() => {
-  return JSON.stringify({
-    mcpServers: {
-      'lizl-work-manager': {
-        command: 'work-manager-mcp',
-        // 若不在 PATH 中，请改成 work-manager-mcp.exe 的绝对路径。
-        args: [],
-      },
-    },
-  }, null, 2);
+  const env: Record<string, string> = {};
+  if (liveInstances.value.length > 1 && status.value?.instance_id) {
+    env.WM_MCP_INSTANCE = status.value.instance_id;
+  }
+  const server: Record<string, unknown> = {
+    command: 'work-manager-mcp',
+    args: [],
+  };
+  if (Object.keys(env).length) server.env = env;
+  return JSON.stringify({ mcpServers: { 'lizl-work-manager': server } }, null, 2);
 });
 
 async function copyText(text: string, label: string) {
@@ -58,6 +90,11 @@ async function copyText(text: string, label: string) {
   } catch {
     uiStore.showMessage('复制失败，请手动选中复制', 'error');
   }
+}
+
+function deviceTime(secs: number) {
+  if (!secs) return '—';
+  return new Date(secs * 1000).toLocaleTimeString('zh-CN');
 }
 </script>
 
@@ -87,22 +124,46 @@ async function copyText(text: string, label: string) {
         </button>
       </div>
 
+      <div v-if="status?.legacy_allow_write_migrated" class="text-[11px] text-amber-700 bg-amber-50 border border-amber-100 rounded-lg px-3 py-2">
+        已从旧版 allow_write 安全迁移：仅开启「本地任务写」，同步/发布/解除未知操作保持关闭。请按需逐项开启。
+      </div>
+
+      <div>
+        <div class="flex items-center gap-1.5 mb-2">
+          <component :is="permissions.tasks_write_local || permissions.sync_run || permissions.zentao_publish || permissions.resolve_unknown ? ShieldCheck : ShieldOff"
+                     class="w-3.5 h-3.5"
+                     :class="(permissions.tasks_write_local || permissions.sync_run || permissions.zentao_publish || permissions.resolve_unknown) ? 'text-amber-500' : 'text-slate-400'" />
+          <p class="text-[13px] text-slate-700">写权限（按用途分开，默认全关）</p>
+        </div>
+        <div class="space-y-2">
+          <div v-for="row in permissionRows" :key="row.key" class="flex items-center justify-between bg-slate-50 rounded-lg px-3 py-2">
+            <div>
+              <p class="text-[12px] text-slate-700">{{ row.label }}</p>
+              <p class="text-[11px] text-slate-400">{{ row.hint }}</p>
+            </div>
+            <button
+              @click="permissions[row.key] = !permissions[row.key]"
+              :class="['relative w-9 h-5 rounded-full transition-colors shrink-0', permissions[row.key] ? 'bg-amber-500' : 'bg-slate-300']"
+            >
+              <span :class="['absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all', permissions[row.key] ? 'left-[18px]' : 'left-0.5']"></span>
+            </button>
+          </div>
+        </div>
+      </div>
+
       <div class="flex items-center justify-between">
         <div>
-          <div class="flex items-center gap-1.5">
-            <component :is="allowWrite ? ShieldCheck : ShieldOff" class="w-3.5 h-3.5" :class="allowWrite ? 'text-amber-500' : 'text-slate-400'" />
-            <p class="text-[13px] text-slate-700">允许 AI 写入本地任务 / 发布 / 同步</p>
-          </div>
-          <p class="text-[11px] text-slate-400 mt-0.5">
-            默认只读。开启后，服务端每次工具调用仍会校验；不会暴露密码、任意 SQL、shell 或任意路径工具。
-          </p>
+          <p class="text-[13px] text-slate-700">stdio 桥超时（秒）</p>
+          <p class="text-[11px] text-slate-400 mt-0.5">长同步/发布可调大；超时只代表客户端放弃等待，服务端可能仍在执行</p>
         </div>
-        <button
-          @click="allowWrite = !allowWrite"
-          :class="['relative w-9 h-5 rounded-full transition-colors shrink-0', allowWrite ? 'bg-amber-500' : 'bg-slate-300']"
-        >
-          <span :class="['absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all', allowWrite ? 'left-[18px]' : 'left-0.5']"></span>
-        </button>
+        <input
+          type="number"
+          min="30"
+          max="3600"
+          :value="timeoutSecs"
+          @change="timeoutSecs = Math.min(3600, Math.max(30, Number(($event.target as HTMLInputElement).value) || 300))"
+          class="w-24 shrink-0 bg-slate-100 rounded-lg px-2.5 py-1.5 text-[13px] text-slate-700 outline-none focus:ring-2 focus:ring-blue-200 tabular-nums"
+        />
       </div>
 
       <div class="flex items-center gap-2">
@@ -116,13 +177,32 @@ async function copyText(text: string, label: string) {
         <div class="bg-slate-50 rounded-lg px-3 py-2 space-y-0.5">
           <p class="text-slate-600 font-medium">Streamable HTTP</p>
           <p class="break-all">{{ status?.url || '启动后显示' }}</p>
-          <p>Host/Origin 校验 + Bearer 鉴权，仅 loopback</p>
+          <p>Host/Origin 校验 + Bearer 鉴权，仅 loopback；无效 MCP-Protocol-Version 返回 400</p>
         </div>
         <div class="bg-slate-50 rounded-lg px-3 py-2 space-y-0.5">
           <p class="text-slate-600 font-medium">stdio 桥</p>
           <p>work-manager-mcp（不单独打开数据库）</p>
-          <p class="break-all">配置：{{ status?.config_path || '启动后显示' }}</p>
+          <p class="break-all">配置目录：{{ status?.config_path || '启动后显示' }}</p>
         </div>
+      </div>
+
+      <div class="rounded-lg border border-slate-100 px-3 py-2">
+        <div class="flex items-center gap-1.5 text-[12px] text-slate-600">
+          <Layers class="w-3.5 h-3.5" />
+          <span>运行中的实例（{{ liveInstances.length }}）</span>
+          <span v-if="liveInstances.length > 1" class="text-amber-600">多个实例时必须让桥明确选择</span>
+        </div>
+        <div class="mt-1.5 space-y-1">
+          <div v-for="inst in liveInstances" :key="inst.instance_id" class="text-[11px] text-slate-500 flex items-center gap-2">
+            <span class="font-mono">{{ inst.instance_id }}</span>
+            <span class="text-slate-400">{{ inst.app_mode }}</span>
+            <span class="text-slate-400 truncate">空间 {{ inst.data_space_id || '—' }}</span>
+            <span class="text-slate-300">心跳 {{ deviceTime(inst.last_seen) }}</span>
+          </div>
+        </div>
+        <p v-if="liveInstances.length > 1" class="text-[11px] text-amber-600 mt-1">
+          桥默认不会选最后写入者：请设置 WM_MCP_INSTANCE=&lt;instance_id&gt;（下方示例已自动带上当前实例）。
+        </p>
       </div>
 
       <div>
@@ -134,7 +214,7 @@ async function copyText(text: string, label: string) {
         </div>
         <pre class="text-[11px] text-slate-600 bg-slate-50 rounded-lg p-2 overflow-x-auto">{{ stdioConfig }}</pre>
         <p class="text-[11px] text-slate-400 mt-1">
-          桥会读取应用写出的 mcp.json 并转发到正在运行的应用。应用未启动时返回 APP_UNAVAILABLE，不隐式启动窗口。
+          桥会读取应用写出的实例索引并转发到正在运行的应用。应用未启动时返回 APP_UNAVAILABLE，不隐式启动窗口。
         </p>
       </div>
 

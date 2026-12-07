@@ -126,19 +126,22 @@ zentao profile            # 可查看/切换已保存账号
 - CLI profile 引用（对应 `zentao --profile`，留空用默认账号）
 - 账号名（仅展示）
 - 同步执行范围：点「加载执行」多选，或手动填写执行 ID
+- 站点时区（默认 `Asia/Shanghai`，也可填 `+08:00`）；用于把禅道日期归一化为 UTC
 - 历史完成窗口（默认 90 天；未完成任务不设创建时间下限）
 - 轮询间隔（默认 5 分钟）
 
-点「测试 CLI」会离线探测版本与可用能力。站点版本、权限或自定义工作流不支持时，同步/发布会明确报错，不会静默绕过。
+点「测试 CLI」只探测本机 CLI 版本与离线 help 能力；点「测试站点」会额外做一次只读执行列表请求，验证该站点的账号/连通性。服务器版本未由 CLI 暴露时不会冒充已探测。站点版本、权限或自定义工作流不支持时，同步/发布会明确报错，不会静默绕过。
 
 ### 3. 同步规则（重要）
 
-- 同步范围是「指定执行里指派给我」的顶层任务；默认 5 分钟轮询，只在应用运行期间发生。
-- 启动后 5 秒补拉一次；失败会指数退避（上限 30 分钟），同一时间只有一个同步作业。
-- 每轮完整分页扫描，按 `(站点, 任务, 远端编号)` 去重；分页失败不推进“最后成功”水位。
-- 原始状态、实际开始/完成时间、工时原值都会保留在远端快照里；**同步时刻不会被当成历史完成时间**。
+- 抓取口径：按所选执行调用 `task list --browse-type all` 分页扫描**全部状态**，不再只依赖 `my tasks --browse-type assignedTo`。这样他人完成、关闭、取消或改指派后，任务不会从同步视野里消失。
+- 新导入仍限定“本人相关”：只有 `assignedTo`、`openedBy`、`finishedBy`、`closedBy`、`canceledBy` 中至少一个等于配置账号时才导入；不会把整个执行里所有人的任务无提示导入。已映射任务不受此过滤，始终继续观察。
+- 每轮结束会对已映射远端 ID 做一次 GET 重核（上限 500 条）；即使任务被移出所选执行、改指派或进入 closed/cancel，也会更新快照。列表消失、403/404 只记录警告，**不会删除本地任务或判定远端删除**。
+- 启动后 5 秒补拉一次；失败指数退避（实际上限 30 分钟，±20% 抖动），同一时间只有一个同步作业。分页失败会明确标记 partial，且不推进“最后成功”水位。
+- 每轮完整分页，按 `(站点, 任务, 远端编号)` 去重；重复页会安全终止。
+- 时间归一化：`Y-m-d`、`Y-m-d H:i:s`、带偏移 RFC3339 都按站点时区转成 UTC 存库；原始字符串保留在远端快照。解析失败会写明确警告并保留导入，不会静默取消历史过滤，也不会用同步时刻补齐。
 - 暂停投影为「进行中 + 暂停标记」；取消/关闭-取消/未知终结**不会**算作完成，也不会污染本地完成统计。
-- 远端列表里消失不代表删除；应用不会因此删除本地任务。本地删除只影响本地，**不会删除禅道任务**；已删除/永久清理的任务不会被下一轮同步复活。
+- 远端列表里消失不代表删除；本地删除只影响本地，**不会删除禅道任务**；已软删除/永久清理的任务不会被下一轮同步复活。
 - 个人备注与远端正文分开保存，同步不会覆盖个人备注。
 
 ### 4. 发布本地任务到禅道
@@ -152,7 +155,9 @@ zentao profile            # 可查看/切换已保存账号
 结果不确定（超时、进程中断、创建成功但 GET 核验失败）时状态是 **unknown**：
 
 - 先到禅道核查是否已经创建；
-- 在任务详情「绑定已有」填入远端编号，应用会 GET 核验后再绑定，并把原操作接回；
+- **若确认远端未创建**：在同步中心点「确认未创建并解除」，或调用应用 MCP `wm_resolve_unknown_operation`。必须填写核查原因并勾选确认；操作会变为 `resolved`（保留原 operation、时间、操作者、原因与新旧操作链），不会自动把“查不到”当成不存在；
+- 若远端已创建：在任务详情「绑定已有」填入远端编号，应用会 GET 核验后再绑定，并把原操作接回；
+- 解除后重新预览发布即可；不能通过换 `idempotency_key` 绕过尚未解除的 unknown；
 - **不要直接重复发布**。同 `idempotency_key` 会返回原 operation，不会再次创建；同 key 不同内容会报 `IDEMPOTENCY_CONFLICT`。
 - 应用不承诺服务端严格 exactly-once（CLI 未证明支持 Idempotency-Key）。
 
@@ -160,13 +165,15 @@ zentao profile            # 可查看/切换已保存账号
 
 应用自带一个本机 MCP，供 Orca 等 AI 客户端读写本地任务、查询同步状态并发起发布；它**不是**禅道原生 MCP 的替代，禅道原生 MCP 可用于补充只读查询。
 
-- 入口：Tauri 进程内唯一的 loopback Streamable HTTP（默认 `http://127.0.0.1:47831/mcp`，端口被占用会自动回落）。
-- stdio 桥：`work-manager-mcp` 读取应用写出的 `mcp.json` 并转发到 loopback；桥本身**不打开 SQLite**。
-- 鉴权：即使 localhost 也要求 Bearer token，并校验 Host/Origin；token 只保存在 `%APPDATA%\com.lizl.workmanager\mcp.json`，不在界面或日志显示明文。
-- 默认只读；写工具（创建/更新/发布/绑定/同步）必须在设置页「AI 接入」明确授予写权限，服务端每次调用还会校验。
-- 工具：`wm_app_info`、`wm_list_projects`、`wm_list_tasks`、`wm_get_task`、`wm_list_subtasks`、`wm_get_zentao_context`、`wm_prepare_publish`、`wm_publish_task`、`wm_bind_remote_task`、`wm_sync_now`、`wm_get_operation`、`wm_create_task`、`wm_update_task`。
+- 入口：Tauri 进程内的 loopback Streamable HTTP（默认 `http://127.0.0.1:47831/mcp`，端口被占用会自动回落）。
+- stdio 桥：`work-manager-mcp` 读取 `mcp-instances/<instance>.json` / `mcp.json` 索引并转发到 loopback；桥本身**不打开 SQLite**。
+- 鉴权：即使 localhost 也要求 Bearer token，并校验 Host/Origin；token 稳定保存在 `%APPDATA%\com.lizl.workmanager\mcp-token.txt`，不在界面或日志显示明文。无效 `MCP-Protocol-Version` 返回 HTTP 400。
+- **写权限按用途分开、默认全关**：本地任务写、同步执行、禅道发布/绑定、解除未知操作四项独立开关；旧版 `allow_write` 只迁移为「本地任务写」，不会隐式打开远端写。拒绝时返回工具 `isError` + 结构化 `FORBIDDEN`，服务端每次调用都校验。
+- **写工具必须携带空间绑定**：`data_space_id` + `expected_generation`（先调用 `wm_app_info` 获取）。缺省直接拒绝；切库后（包括切回同一 space_id 的新 generation）旧请求被拒绝，不能静默写当前库。读请求可省略绑定，但返回当前身份。
+- 工具：`wm_app_info`、`wm_list_projects`、`wm_list_tasks`、`wm_get_task`、`wm_list_subtasks`、`wm_get_zentao_context`、`wm_prepare_publish`、`wm_publish_task`、`wm_bind_remote_task`、`wm_sync_now`、`wm_resolve_unknown_operation`、`wm_get_operation`、`wm_create_task`、`wm_update_task`。
+- `wm_get_task` 正文默认最多返回 8000 字符，可用 `max_description_chars` / `description_offset` 分段读取，返回值带 `description_has_more` 与 `next_description_offset`。
 - 不暴露密码、任意 SQL、shell、任意路径工具；写操作全部走与页面相同的 Rust 领域服务。
-- 应用未启动时桥返回清晰的 `APP_UNAVAILABLE`；不会隐式启动应用窗口。
+- 应用未启动时桥返回清晰的 `APP_UNAVAILABLE`；不会隐式启动应用窗口。stdio 读超时可配置（默认 300 秒，`WM_MCP_TIMEOUT_SECS` 或设置页），超时会提示“服务端可能仍在运行，请用 wm_get_operation / 同步中心查询，不要重复发布”。
 
 Orca / 其他 MCP 客户端（stdio）示例：
 
@@ -181,14 +188,18 @@ Orca / 其他 MCP 客户端（stdio）示例：
 }
 ```
 
-若 `work-manager-mcp` 不在 PATH，请填它的绝对路径（开发构建在 `target/debug/work-manager-mcp.exe`）。也可以直接连接 HTTP：`http://127.0.0.1:47831/mcp`，请求头 `Authorization: Bearer <mcp.json 中的 token>`。
+若 `work-manager-mcp` 不在 PATH，请填它的绝对路径（开发构建在 `target/debug/work-manager-mcp.exe`）。也可以直接连接 HTTP：`http://127.0.0.1:47831/mcp`，请求头 `Authorization: Bearer <mcp-token.txt 中的 token>`。
+
+**多实例**：开发版和发布版同时打开时，每个实例写自己的 `mcp-instances/<id>.json` 并每 30 秒心跳。桥默认读取索引；若有多个存活实例，会返回清晰错误而**不会选最后写入者**。此时请用 `WM_MCP_INSTANCE=<instance_id>`（或 `work-manager-mcp --instance <id>`）或 `WM_MCP_CONFIG=<实例文件>` 明确选择；设置页会列出实例 ID 并生成带 `env` 的配置示例。
 
 ### 6. 失败恢复与已知限制
 
-- 同步失败：先看「禅道同步」同步中心的最后错误与分页进度；修复网络/权限后手动同步或等下一轮。失败页不会推进水位，恢复后会重新扫描。
-- 发布 unknown：按上面的「绑定已有」流程核查，不要盲目补发。
+- 同步失败：先看「禅道同步」同步中心的最后错误、分页进度与警告；修复网络/权限后手动同步或等下一轮。失败页/重核网络失败不会推进水位，恢复后会重新扫描。
+- 发布 unknown：先核查；确认未创建则「确认未创建并解除」，已创建则「绑定已有」。不要盲目补发。
 - 切换数据库：进行中的旧请求会被拒绝（`DATA_SPACE_CHANGED`），不会写入新库；开发库（`data/tasks.dev.db`）与发布库分开。
+- **克隆库**：应用在应用配置目录维护 `space-registry.json`。若同一 `space_id` 出现在不同路径，启动时会提示，切库会返回 `CLONE_DATA_SPACE`；只有用户明确点「为当前克隆库生成新身份」才会修改该库的 `space_id`，不会自动改原库或备份。
 - 已知限制：本轮不包含双向状态流转、附件上传、复杂子任务树、跨机 OAuth、独立常驻后台。关闭应用或电脑休眠时没有实时同步；Orca 也没有禅道事件，不能承诺“禅道一变更就触发”。
+- 运维：`operations` 审计暂未自动清理，后续可按保留期清理；多实例共享同一份首选项/令牌，但每个实例的 loopback 端口与实例文件独立。
 - 真实站点验证：本机 CLI 契约已按 0.4.4 离线 help 核实；实际服务器版本、权限、自定义字段与 idempotency 能力仍需要目标站点只读探测后再确认。
 
 ## 数据存储

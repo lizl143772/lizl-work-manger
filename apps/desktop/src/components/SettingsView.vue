@@ -81,7 +81,24 @@ async function reloadAllData() {
 async function applyDbPath(path: string) {
   switchingDb.value = true;
   try {
-    const info = await api.setDbPath(path);
+    let info;
+    try {
+      info = await api.setDbPath(path);
+    } catch (e: any) {
+      // 克隆库：默认拒绝；只有用户明确确认才生成新身份。
+      if (e?.code === 'CLONE_DATA_SPACE') {
+        const ok = await uiStore.confirm(
+          '检测到克隆数据库',
+          `${e.message}
+
+是否只为这个新文件生成新的数据空间身份？原库和备份不会被修改。`
+        );
+        if (!ok) return;
+        info = await api.setDbPath(path, true);
+      } else {
+        throw e;
+      }
+    }
     appInfo.value = info;
     dbPathInput.value = info.db_path;
     await reloadAllData();
@@ -90,6 +107,22 @@ async function applyDbPath(path: string) {
     uiStore.showMessage(e.message || '切换失败', 'error');
   } finally {
     switchingDb.value = false;
+  }
+}
+
+async function regenerateCloneIdentity() {
+  const ok = await uiStore.confirm(
+    '为当前克隆库生成新身份？',
+    '只会修改当前数据库的 data_space_id，让多个克隆库可以被区分；不会动原库、备份或其他数据库文件。'
+  );
+  if (!ok) return;
+  try {
+    const info = await api.regenerateSpaceIdentity();
+    appInfo.value = info;
+    await reloadAllData();
+    uiStore.showMessage('已为当前克隆库生成新身份', 'success');
+  } catch (e: any) {
+    uiStore.showMessage(e.message || '生成新身份失败', 'error');
   }
 }
 
@@ -345,6 +378,12 @@ async function resetSettings() {
           <p v-if="appInfo?.startup_notice" class="text-[11px] text-amber-600 mt-1.5">
             {{ appInfo.startup_notice }}
           </p>
+          <div v-if="appInfo?.clone_warning" class="text-[11px] text-amber-700 bg-amber-50 border border-amber-100 rounded-lg px-3 py-2 mt-2 space-y-1">
+            <p>{{ appInfo.clone_warning }}</p>
+            <button @click="regenerateCloneIdentity" class="px-2 py-1 rounded-md text-[11px] text-white bg-amber-600 hover:bg-amber-700">
+              为当前克隆库生成新身份
+            </button>
+          </div>
         </div>
 
         <!-- 更换数据库文件 -->

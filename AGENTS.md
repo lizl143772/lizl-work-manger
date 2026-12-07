@@ -57,7 +57,7 @@
 │       └── storage/
 │           ├── db.rs        # Database 结构体，封装任务/项目/密码 SQL
 │           ├── integration.rs # 集成表：站点/范围/远端链接/快照/作业/outbox/操作
-│           └── schema.rs    # 版本化迁移（schema_migrations 表，当前 version 10）
+│           └── schema.rs    # 版本化迁移（schema_migrations 表，当前 version 11）
 ├── crates/wm-mcp/           # 应用 MCP：协议、工具定义、loopback HTTP（Bearer/Host/Origin）
 ├── crates/work-manager-mcp/ # stdio 桥：读取 mcp.json 转发到 loopback，不打开 SQLite
 ├── src-tauri/               # Tauri 壳（package name: "lizl-work-manager"）
@@ -104,13 +104,15 @@ cargo build
 - **进程模型**：Tauri 2 单进程模型 —— WebView 渲染前端，Rust 侧通过 `invoke` 命令处理业务。
 - **状态管理**：`AppState { service: Arc<WorkManagerService>, startup_notice, mcp, mcp_shutdown }`。页面命令、同步、发布与应用 MCP 共用同一个 Rust 领域服务；`WorkManagerService` 内部用 `Mutex<DataSpace { db, path, space_id, generation, schema_version }>` 保证一次读取拿到一致快照，网络调用（禅道 CLI）绝不持有该锁。
 - **数据空间与切库**：`set_db_path` 先打开新库再整体替换并递增 generation；在途同步/发布提交前复核 generation，不匹配返回 `DATA_SPACE_CHANGED`，不会把旧请求结果写进新库。
-- **应用 MCP**：Tauri setup 启动 `wm-mcp` 的 loopback Streamable HTTP（默认 127.0.0.1:47831，占用时回落），要求 Bearer token 并校验 Host/Origin；`work-manager-mcp` 是 stdio 桥，只转发到 loopback、不单独打开 SQLite。默认只读，写权限在本地设置明确授予并由服务端校验。MCP 配置（含 token）在 `app_config_dir/mcp.json`，不写日志、不在界面显示明文。
+- **应用 MCP**：Tauri setup 启动 `wm-mcp` 的 loopback Streamable HTTP（默认 127.0.0.1:47831，占用时回落），要求 Bearer token 并校验 Host/Origin、无效 `MCP-Protocol-Version` 返回 400。写权限按 `tasks_write_local` / `sync_run` / `zentao_publish` / `resolve_unknown` 四项分开，默认全关，服务端每次工具调用校验；写工具必须携带 `data_space_id` + `expected_generation`。`work-manager-mcp` 是 stdio 桥，只转发到 loopback、不单独打开 SQLite；实例文件在 `app_config_dir/mcp-instances/<id>.json`，`mcp.json` 只是索引，多实例时桥必须用 `WM_MCP_INSTANCE`/`WM_MCP_CONFIG` 明确选择。token 在 `mcp-token.txt`，不写日志、不在界面显示明文。
+- **克隆库检测**：`space-registry.json` 记录 space_id↔路径；同 ID 不同路径启动时提示，切库返回 `CLONE_DATA_SPACE`，只有用户明确生成新身份才修改克隆库的 space_id。
+- **同步抓取口径**：按所选执行 `task list --browse-type all` 全状态分页，新导入按 assignedTo/openedBy/finishedBy/closedBy/canceledBy 做本人身份过滤；每轮再对已映射远端 ID 做 GET 重核。禅道日期按站点时区（默认 Asia/Shanghai）归一化为 UTC，解析失败写警告。
 - **同步调度**：setup 启动一个后台线程，启动 5 秒后补拉，之后按范围 `interval_minutes`（默认 5 分钟）轮询；失败指数退避（上限 30 分钟），同一时间只有一个同步作业。关闭应用后不保证同步。
 - **数据库路径**：可由用户在设置页自选，优先级为「用户选择 > 默认位置」。
   - 用户选择的路径持久化在应用配置目录的 `db_path.txt`（`src-tauri/src/config.rs` 管理），启动时读取；配置指向的文件已不存在时回落到默认位置，并在设置页提示。
   - 默认位置：开发（`debug_assertions`）为 `../data/tasks.dev.db`（相对 src-tauri 工作目录，即仓库根 `data/tasks.dev.db`）；发布为 `app_data_dir()/data/tasks.db`。
   - 切换是**运行期生效**的：`set_db_path` 先试开新库（打不开就报错、当前连接不动），成功后再写配置并替换 `AppState.db` 里的连接；前端拿到结果要整体重拉一遍数据。
-- **数据库迁移**：`storage/schema.rs` 用 `schema_migrations` 表做线性版本迁移（当前到 **version 10**：v2 attachments、v3 time_spent、v4 完成时间索引、v5 回收站索引、v6 started_at、v7 历史数据回填、v8 password_entries 表、v9 tasks.parent_id 子任务、v10 禅道集成表 + tasks.revision/personal_note + data_space_meta）。新增 schema 变更时追加一个 `if version < N { ... }` 块，不要修改已有块。
+- **数据库迁移**：`storage/schema.rs` 用 `schema_migrations` 表做线性版本迁移（当前到 **version 10**：v2 attachments、v3 time_spent、v4 完成时间索引、v5 回收站索引、v6 started_at、v7 历史数据回填、v8 password_entries 表、v9 tasks.parent_id 子任务、v10 禅道集成表 + tasks.revision/personal_note + data_space_meta、v11 站点时区 + unknown 解除审计字段 + sync_jobs 快照/警告）。新增 schema 变更时追加一个 `if version < N { ... }` 块，不要修改已有块。
 - **子任务（`tasks.parent_id`）**：子任务**复用 `tasks` 表**，靠自关联的 `parent_id` 区分（`ON DELETE CASCADE`），因此状态机、开始/完成时间与耗时口径全部与主任务同一套逻辑，不存在第二份实现。只允许一层嵌套（子任务不能再有子任务）。项目继承父任务；换项目时子任务跟着走。
   - **状态不联动**：子任务全部完成**不会**自动把主任务标记完成，只在卡片上给提示，由用户手动改主任务状态。
   - **不参与全局聚合**：任务列表、侧栏计数、日历、统计都只统计顶层任务（`parent_id IS NULL`），子任务是主任务的展开明细。
@@ -147,8 +149,8 @@ cargo build
 ## 测试
 
 - Rust 侧已有测试：`crates/todo-core/src/storage/db.rs` 末尾的 `#[cfg(test)]` 模块（`cargo test -p todo-core` 运行，`Database` 可独立于 Tauri 实例化），覆盖状态机耗时口径、列顺序契约、关键字过滤、null 清空语义，子任务的项目继承/独立计时、状态不联动、聚合排除、级联删除与恢复、禁止二级嵌套，以及密码条目的 CRUD 往返、搜索范围、分类聚合与字段规范化等。改动存储层逻辑时应同步更新/补充这里的测试。
-- 集成/同步/发布定向测试：`cargo test -p todo-core --test integration_flow`（临时库 + fake 适配器），覆盖分页去重、失败页不推进水位、重复页终止、状态/时间保留、取消不混为完成、切库在途隔离、重复发布与 unknown 不重发、本地删除/永久清理不复活、执行/历史范围过滤。禁止使用 dev 默认库或用户数据。
-- MCP 协议测试：`cargo test -p wm-mcp`（握手、tools/list、只读拒写、写权限、data_space_id、HTTP token/Host/Origin），`cargo test -p work-manager-mcp`（真实 HTTP 服务 + 真实 stdio 桥二进制的端到端协议、服务未启动时 APP_UNAVAILABLE）。
+- 集成/同步/发布定向测试：`cargo test -p todo-core --test integration_flow`（临时库 + fake 适配器），覆盖分页去重、失败页不推进水位、重复页终止、状态/时间保留、取消不混为完成、改指派/他人关闭取消/移出执行仍按 ID 更新、时区归一化/历史过滤/非法时间警告、切库在途隔离、重复发布与 unknown 不重发、unknown 人工解除/幂等/操作链/重启持久、本地删除/永久清理不复活、克隆库检测、generation 绑定。禁止使用 dev 默认库或用户数据。
+- MCP 协议测试：`cargo test -p wm-mcp`（握手、tools/list、分项权限、只读拒写 isError、空间绑定/generation、正文分段、HTTP token/Host/Origin/Protocol-Version），`cargo test -p work-manager-mcp`（真实 HTTP 服务 + 真实 stdio 桥二进制的端到端协议、服务未启动时 APP_UNAVAILABLE、多实例歧义/显式选择/超时可配置）。
 - 前端尚未配置测试框架，不要擅自引入；无 CI 配置。
 - 验证改动的主要方式：`cargo check --workspace` + `cargo test --workspace`（Rust）+ `pnpm --dir apps/desktop build`（前端类型检查与构建）+ `pnpm tauri dev` 手动验证。页面点击验收由用户判断。
 

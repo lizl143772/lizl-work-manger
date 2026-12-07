@@ -2155,8 +2155,8 @@ mod tests {
 
         assert_eq!(
             db.schema_version().expect("schema version"),
-            10,
-            "schema 版本应升到 10（追加禅道集成迁移）"
+            11,
+            "schema 版本应升到 11（r2 追加时区/解除审计字段）"
         );
 
         let columns: i64 = db
@@ -2168,6 +2168,34 @@ mod tests {
             )
             .expect("query table info");
         assert_eq!(columns, 9, "password_entries 应有 9 列");
+
+        let timezone_col: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('integration_sites') WHERE name = 'timezone'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("site timezone column");
+        assert_eq!(timezone_col, 1, "v11 应追加站点时区列");
+        let resolved_col: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('operations') WHERE name = 'resolved_at'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("operation resolved column");
+        assert_eq!(resolved_col, 1, "v11 应追加 unknown 解除审计列");
+        let supersedes_col: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('publish_outbox') WHERE name = 'supersedes_operation_id'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("outbox supersedes column");
+        assert_eq!(supersedes_col, 1, "v11 应追加重发操作链列");
 
         let count: u64 = db
             .conn

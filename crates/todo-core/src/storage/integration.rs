@@ -9,6 +9,7 @@ use rusqlite::{params, params_from_iter, OptionalExtension};
 use uuid::Uuid;
 
 use crate::error::{Result, TodoError};
+use crate::integrations::time::{minutes_between, parse_remote_datetime, SiteTimeZone};
 use crate::models::integration::{
     IntegrationSiteInput, OperationInfo, PublishPreview, RemoteLinkInfo, RemoteTaskData,
     RemoteTaskState, SiteConfig, SyncScope,
@@ -48,6 +49,10 @@ pub(crate) struct OutboxRow {
     pub remote_id: Option<String>,
     pub remote_web_url: Option<String>,
     pub last_error: Option<String>,
+    pub resolved_at: Option<String>,
+    pub resolved_by: Option<String>,
+    pub resolution_reason: Option<String>,
+    pub supersedes_operation_id: Option<String>,
 }
 
 /// 一次远端任务落库的结果。
@@ -56,9 +61,11 @@ pub(crate) enum ImportOutcome {
     Created(String),
     Updated(String),
     /// 远端取消/未知终结：只更新链接与快照，不投影为本地完成。
-    Skipped,
+    SnapshotOnly,
     /// 本地已软删除/永久清理：保持隐藏，不复活。
     Hidden,
+    /// 远端快照与本地任务都未变化；不递增 revision、不触发页面刷新。
+    Unchanged,
 }
 
 fn now_rfc3339() -> String {
@@ -82,12 +89,6 @@ pub(crate) fn build_web_url(base_url: &str, remote_id: &str) -> String {
     format!("{}/index.php?m=task&f=view&taskID={}", base, remote_id)
 }
 
-fn parse_rfc3339(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|d| d.with_timezone(&chrono::Utc))
-}
-
 /// 远端优先级 1..4（1 最紧急）→ 本地 0..3。有损投影，原值另存快照。
 fn project_priority(remote: Option<i32>) -> u8 {
     match remote {
@@ -98,13 +99,41 @@ fn project_priority(remote: Option<i32>) -> u8 {
     }
 }
 
-/// 用远端真实开始/完成时间计算本地耗时分钟数。缺失时返回 None，
-/// 绝不用“本次同步时刻”补齐。
-fn elapsed_minutes(real_started: Option<&str>, finished: Option<&str>) -> Option<i32> {
-    let start = parse_rfc3339(real_started?)?;
-    let end = parse_rfc3339(finished?)?;
-    let seconds = (end - start).num_seconds();
-    Some(((seconds as f64) / 60.0).round().max(0.0) as i32)
+/// 追加一条去重、限长的同步警告。
+pub(crate) fn push_warning(warnings: &mut Vec<String>, message: impl Into<String>) {
+    let message = message.into();
+    if warnings.len() < 20 && !warnings.iter().any(|w| w == &message) {
+        warnings.push(message);
+    }
+}
+
+fn site_timezone(site: &SiteConfig, warnings: &mut Vec<String>) -> SiteTimeZone {
+    match SiteTimeZone::parse(&site.timezone) {
+        Ok(tz) => tz,
+        Err(e) => {
+            push_warning(warnings, e);
+            SiteTimeZone::default_shanghai()
+        }
+    }
+}
+
+/// 把远端真实开始/完成时间按站点时区归一化为 UTC，并计算本地耗时分钟数。
+/// 原始值仍保留在 remote 快照中；绝不用“本次同步时刻”补齐。
+fn normalized_remote_times(
+    remote: &RemoteTaskData,
+    tz: &SiteTimeZone,
+    warnings: &mut Vec<String>,
+) -> (Option<String>, Option<String>, Option<i32>) {
+    let start = parse_remote_datetime(remote.real_started.as_deref(), tz);
+    let end = parse_remote_datetime(remote.finished_date.as_deref(), tz);
+    if let Some(w) = start.warning.clone() {
+        push_warning(warnings, format!("任务 {} 开始时间：{}", remote.id, w));
+    }
+    if let Some(w) = end.warning.clone() {
+        push_warning(warnings, format!("任务 {} 完成时间：{}", remote.id, w));
+    }
+    let spent = minutes_between(start.utc, end.utc);
+    (start.normalized(), end.normalized(), spent)
 }
 
 impl Database {
@@ -125,6 +154,32 @@ impl Database {
             params![now],
         )?;
         Ok(())
+    }
+
+    /// 只读窥探数据库的 space_id，不触发迁移；用于切库前拒绝克隆库。
+    pub fn peek_space_id(path: &std::path::Path) -> Result<Option<String>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let has_table: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'data_space_meta'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_table == 0 {
+            return Ok(None);
+        }
+        Ok(conn
+            .query_row(
+                "SELECT value FROM data_space_meta WHERE key = 'space_id'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?)
     }
 
     pub fn data_space_id(&self) -> Result<String> {
@@ -160,10 +215,20 @@ impl Database {
         Ok(())
     }
 
+    /// 显式把当前库重置为新的数据空间身份（只由用户确认的“克隆库生成新身份”调用）。
+    pub(crate) fn reset_data_space_identity(&self, new_space_id: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO data_space_meta (key, value) VALUES ('space_id', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![new_space_id],
+        )?;
+        Ok(())
+    }
+
     // ---------- 站点与范围 ----------
 
     fn map_site(row: &rusqlite::Row) -> rusqlite::Result<SiteConfig> {
-        let caps: String = row.get(9)?;
+        let caps: String = row.get(10)?;
         Ok(SiteConfig {
             id: row.get(0)?,
             provider: row.get(1)?,
@@ -172,16 +237,17 @@ impl Database {
             profile_ref: row.get(4)?,
             account: row.get(5)?,
             display_name: row.get(6)?,
-            server_version: row.get(7)?,
-            cli_version: row.get(8)?,
+            timezone: row.get(7)?,
+            server_version: row.get(8)?,
+            cli_version: row.get(9)?,
             capabilities: serde_json::from_str(&caps).unwrap_or_default(),
-            enabled: row.get::<_, i32>(10)? == 1,
-            created_at: row.get(11)?,
-            updated_at: row.get(12)?,
+            enabled: row.get::<_, i32>(11)? == 1,
+            created_at: row.get(12)?,
+            updated_at: row.get(13)?,
         })
     }
 
-    const SITE_COLUMNS: &'static str = "id, provider, name, base_url, profile_ref, account, display_name, server_version, cli_version, capabilities_json, enabled, created_at, updated_at";
+    const SITE_COLUMNS: &'static str = "id, provider, name, base_url, profile_ref, account, display_name, timezone, server_version, cli_version, capabilities_json, enabled, created_at, updated_at";
 
     pub fn list_sites(&self) -> Result<Vec<SiteConfig>> {
         let mut stmt = self.conn.prepare(&format!(
@@ -214,10 +280,16 @@ impl Database {
         let now = now_rfc3339();
         let id = Uuid::new_v4().to_string();
         let caps = serde_json::to_string(&Vec::<String>::new()).unwrap_or_else(|_| "[]".into());
+        let timezone = input
+            .timezone
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("Asia/Shanghai");
         self.conn.execute(
             "INSERT INTO integration_sites
-             (id, provider, name, base_url, profile_ref, account, display_name, server_version, cli_version, capabilities_json, enabled, created_at, updated_at)
-             VALUES (?1, 'zentao', ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, ?8, ?9, ?9)",
+             (id, provider, name, base_url, profile_ref, account, display_name, timezone, server_version, cli_version, capabilities_json, enabled, created_at, updated_at)
+             VALUES (?1, 'zentao', ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, ?10)",
             params![
                 id,
                 input.name.trim(),
@@ -225,6 +297,7 @@ impl Database {
                 input.profile_ref.as_deref(),
                 input.account.as_deref(),
                 input.display_name.as_deref(),
+                timezone,
                 caps,
                 if input.enabled.unwrap_or(true) { 1 } else { 0 },
                 now
@@ -253,16 +326,23 @@ impl Database {
     }
 
     pub fn update_site(&self, id: &str, input: &IntegrationSiteInput) -> Result<SiteConfig> {
-        let _ = self.get_site(id)?;
+        let existing = self.get_site(id)?;
         let now = now_rfc3339();
+        let timezone = input
+            .timezone
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(existing.timezone.as_str());
         self.conn.execute(
-            "UPDATE integration_sites SET name = ?1, base_url = ?2, profile_ref = ?3, account = ?4, display_name = ?5, enabled = ?6, updated_at = ?7 WHERE id = ?8",
+            "UPDATE integration_sites SET name = ?1, base_url = ?2, profile_ref = ?3, account = ?4, display_name = ?5, timezone = ?6, enabled = ?7, updated_at = ?8 WHERE id = ?9",
             params![
                 input.name.trim(),
                 input.base_url.trim(),
                 input.profile_ref.as_deref(),
                 input.account.as_deref(),
                 input.display_name.as_deref(),
+                timezone,
                 if input.enabled.unwrap_or(true) { 1 } else { 0 },
                 now,
                 id
@@ -541,6 +621,18 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn snapshot_hash(&self, link_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT content_hash FROM remote_snapshots WHERE link_id = ?1",
+                params![link_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     fn upsert_snapshot(
         &self,
         link_id: &str,
@@ -589,6 +681,8 @@ impl Database {
         status: TaskStatus,
         now: &str,
         project_id: &str,
+        tz: &SiteTimeZone,
+        warnings: &mut Vec<String>,
     ) -> Result<String> {
         let id = Uuid::new_v4().to_string();
         let title = remote.title.trim();
@@ -597,16 +691,12 @@ impl Database {
         } else {
             title.chars().take(500).collect::<String>()
         };
-        let started_at = remote.real_started.clone();
+        let (started_at, finished_at, time_spent) = normalized_remote_times(remote, tz, warnings);
         let completed_at = if status == TaskStatus::Completed {
-            remote.finished_date.clone()
+            finished_at
         } else {
             None
         };
-        let time_spent = elapsed_minutes(
-            remote.real_started.as_deref(),
-            remote.finished_date.as_deref(),
-        );
         self.conn.execute(
             "INSERT INTO tasks
              (id, project_id, parent_id, title, description, status, priority, due_date, completed_at,
@@ -634,24 +724,18 @@ impl Database {
         remote: &RemoteTaskData,
         status: TaskStatus,
         now: &str,
+        tz: &SiteTimeZone,
+        warnings: &mut Vec<String>,
     ) -> Result<()> {
-        let started_at = remote
-            .real_started
-            .clone()
-            .or_else(|| task.started_at.clone());
+        let (started_norm, finished_norm, time_spent_norm) =
+            normalized_remote_times(remote, tz, warnings);
+        let started_at = started_norm.or_else(|| task.started_at.clone());
         let completed_at = if status == TaskStatus::Completed {
-            remote
-                .finished_date
-                .clone()
-                .or_else(|| task.completed_at.clone())
+            finished_norm.or_else(|| task.completed_at.clone())
         } else {
             None
         };
-        let time_spent = elapsed_minutes(
-            remote.real_started.as_deref(),
-            remote.finished_date.as_deref(),
-        )
-        .or(task.time_spent);
+        let time_spent = time_spent_norm.or(task.time_spent);
         let title = {
             let t = remote.title.trim();
             if t.is_empty() {
@@ -679,12 +763,15 @@ impl Database {
         Ok(())
     }
 
-    /// 把一条远端任务落库（幂等 upsert）。
+    /// 把一条远端任务落库（幂等 upsert）。时间按站点时区归一化；解析失败
+    /// 写入 warnings，不用同步时刻补齐。
     pub(crate) fn apply_remote_task(
         &self,
         site: &SiteConfig,
         remote: &RemoteTaskData,
+        warnings: &mut Vec<String>,
     ) -> Result<ImportOutcome> {
+        let tz = site_timezone(site, warnings);
         let state = remote.derive_state();
         let local_status = state.local_status();
         let now = now_rfc3339();
@@ -730,6 +817,10 @@ impl Database {
         let row = self
             .find_link(&site.id, "task", &remote.id)?
             .ok_or_else(|| TodoError::DatabaseError(rusqlite::Error::QueryReturnedNoRows))?;
+        let raw_json = serde_json::to_string(&remote.raw).unwrap_or_else(|_| "{}".into());
+        let new_hash = content_hash(&raw_json);
+        let previous_hash = self.snapshot_hash(&link_id)?;
+        let snapshot_changed = previous_hash.as_deref() != Some(new_hash.as_str());
 
         // 本地已删除/永久清理：保持隐藏，不复活。
         if row.availability == "ignored" {
@@ -765,7 +856,17 @@ impl Database {
             }
             match local_status {
                 Some(status) => {
-                    self.update_task_from_remote(&task, remote, status, &now)?;
+                    if !snapshot_changed {
+                        self.upsert_snapshot(
+                            &link_id,
+                            site.account.as_deref(),
+                            remote,
+                            state.as_str(),
+                            &now,
+                        )?;
+                        return Ok(ImportOutcome::Unchanged);
+                    }
+                    self.update_task_from_remote(&task, remote, status, &now, &tz, warnings)?;
                     self.update_link_state(
                         &link_id,
                         &remote.status,
@@ -808,14 +909,35 @@ impl Database {
                         state.as_str(),
                         &now,
                     )?;
-                    Ok(ImportOutcome::Skipped)
+                    Ok(if snapshot_changed {
+                        ImportOutcome::SnapshotOnly
+                    } else {
+                        ImportOutcome::Unchanged
+                    })
                 }
             }
         } else {
             match local_status {
                 Some(status) => {
+                    if !snapshot_changed {
+                        self.upsert_snapshot(
+                            &link_id,
+                            site.account.as_deref(),
+                            remote,
+                            state.as_str(),
+                            &now,
+                        )?;
+                        return Ok(ImportOutcome::Unchanged);
+                    }
                     let project_id = self.get_default_project_id()?;
-                    let task_id = self.create_imported_task(remote, status, &now, &project_id)?;
+                    let task_id = self.create_imported_task(
+                        remote,
+                        status,
+                        &now,
+                        &project_id,
+                        &tz,
+                        warnings,
+                    )?;
                     self.update_link_state(
                         &link_id,
                         &remote.status,
@@ -857,7 +979,11 @@ impl Database {
                         state.as_str(),
                         &now,
                     )?;
-                    Ok(ImportOutcome::Skipped)
+                    Ok(if snapshot_changed {
+                        ImportOutcome::SnapshotOnly
+                    } else {
+                        ImportOutcome::Unchanged
+                    })
                 }
             }
         }
@@ -931,6 +1057,22 @@ impl Database {
             [],
             |row| row.get(0),
         )?)
+    }
+
+    /// 当前站点所有仍然有本地任务（含软删除）的远端 ID，用于每轮按 ID 重核。
+    /// tombstone（本地永久清理）不在其中，避免复活。
+    pub(crate) fn list_mapped_remote_ids(&self, site_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT remote_id FROM remote_links
+             WHERE site_id = ?1 AND local_task_id IS NOT NULL AND availability != 'ignored'
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![site_id], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     // ---------- 同步检查点与作业 ----------
@@ -1013,10 +1155,14 @@ impl Database {
         created: u64,
         updated: u64,
         skipped: u64,
+        snapshot_updates: u64,
+        warnings: &[String],
     ) -> Result<()> {
+        let warnings_json = serde_json::to_string(warnings).unwrap_or_else(|_| "[]".into());
         self.conn.execute(
             "UPDATE sync_jobs SET pages_done = ?1, pages_total = ?2, tasks_seen = ?3,
-                    tasks_created = ?4, tasks_updated = ?5, tasks_skipped = ?6 WHERE id = ?7",
+                    tasks_created = ?4, tasks_updated = ?5, tasks_skipped = ?6,
+                    snapshot_updates = ?7, warnings_json = ?8 WHERE id = ?9",
             params![
                 pages_done,
                 pages_total.map(|v| v as i64),
@@ -1024,6 +1170,8 @@ impl Database {
                 created as i64,
                 updated as i64,
                 skipped as i64,
+                snapshot_updates as i64,
+                warnings_json,
                 job_id
             ],
         )?;
@@ -1067,6 +1215,8 @@ impl Database {
                     'pages_total', pages_total, 'pages_done', pages_done,
                     'tasks_seen', tasks_seen, 'tasks_created', tasks_created,
                     'tasks_updated', tasks_updated, 'tasks_skipped', tasks_skipped,
+                    'snapshot_updates', snapshot_updates,
+                    'warnings', json(COALESCE(warnings_json, '[]')),
                     'complete', CASE WHEN complete = 1 THEN json('true') ELSE json('false') END,
                     'last_error', last_error,
                     'data_space_id', data_space_id, 'generation', generation,
@@ -1225,7 +1375,7 @@ impl Database {
             .optional()?)
     }
 
-    const OUTBOX_COLUMNS: &'static str = "operation_id, space_id, task_id, site_id, idempotency_key, payload_hash, payload_json, expected_revision, state, attempts, remote_id, remote_web_url, last_error";
+    const OUTBOX_COLUMNS: &'static str = "operation_id, space_id, task_id, site_id, idempotency_key, payload_hash, payload_json, expected_revision, state, attempts, remote_id, remote_web_url, last_error, resolved_at, resolved_by, resolution_reason, supersedes_operation_id";
 
     fn map_outbox(row: &rusqlite::Row) -> rusqlite::Result<OutboxRow> {
         Ok(OutboxRow {
@@ -1242,6 +1392,10 @@ impl Database {
             remote_id: row.get(10)?,
             remote_web_url: row.get(11)?,
             last_error: row.get(12)?,
+            resolved_at: row.get(13)?,
+            resolved_by: row.get(14)?,
+            resolution_reason: row.get(15)?,
+            supersedes_operation_id: row.get(16)?,
         })
     }
 
@@ -1257,13 +1411,14 @@ impl Database {
         payload_hash: &str,
         payload_json: &str,
         expected_revision: Option<i64>,
+        supersedes_operation_id: Option<&str>,
     ) -> Result<()> {
         let now = now_rfc3339();
         let _ = scope_id;
         self.conn.execute(
             "INSERT INTO publish_outbox
-             (operation_id, space_id, task_id, site_id, scope_id, idempotency_key, payload_hash, payload_json, expected_revision, state, attempts, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', 0, ?10, ?10)",
+             (operation_id, space_id, task_id, site_id, scope_id, idempotency_key, payload_hash, payload_json, expected_revision, state, attempts, created_at, updated_at, supersedes_operation_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', 0, ?10, ?10, ?11)",
             params![
                 operation_id,
                 space_id,
@@ -1274,7 +1429,8 @@ impl Database {
                 payload_hash,
                 payload_json,
                 expected_revision,
-                now
+                now,
+                supersedes_operation_id
             ],
         )?;
         Ok(())
@@ -1297,6 +1453,83 @@ impl Database {
             params![state, attempts, remote_id, web_url, last_error, now_rfc3339(), operation_id],
         )?;
         Ok(())
+    }
+
+    /// 同一任务最近一次被人工解除的 unknown 操作（用于新操作的“取代”链）。
+    pub(crate) fn latest_resolved_operation_for_task(
+        &self,
+        space_id: &str,
+        task_id: &str,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT operation_id FROM publish_outbox
+                 WHERE space_id = ?1 AND task_id = ?2 AND state = 'resolved'
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![space_id, task_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// 人工确认“远端未创建”后解除 unknown 操作。
+    /// 只允许 unknown → resolved；sending/pending/succeeded/failed 一律拒绝。
+    /// 对已 resolved 的重复调用是幂等的，直接返回原操作。
+    pub(crate) fn resolve_unknown_operation(
+        &self,
+        operation_id: &str,
+        reason: &str,
+        actor: &str,
+    ) -> Result<OperationInfo> {
+        let tx = self.conn.unchecked_transaction()?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT state, task_id FROM publish_outbox WHERE operation_id = ?1",
+                params![operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((state, _task_id)) = row else {
+            return Err(TodoError::NotFound(format!("操作 {} 不存在", operation_id)));
+        };
+        if state == "resolved" {
+            drop(tx);
+            return self
+                .get_operation(operation_id)?
+                .ok_or_else(|| TodoError::NotFound(format!("操作 {} 不存在", operation_id)));
+        }
+        if state != "unknown" {
+            return Err(TodoError::Conflict(format!(
+                "只能解除 unknown 操作；当前状态为 {}",
+                state
+            )));
+        }
+
+        let now = now_rfc3339();
+        let affected = tx.execute(
+            "UPDATE publish_outbox
+             SET state = 'resolved', resolved_at = ?1, resolved_by = ?2,
+                 resolution_reason = ?3, updated_at = ?1
+             WHERE operation_id = ?4 AND state = 'unknown'",
+            params![now, actor, reason, operation_id],
+        )?;
+        if affected != 1 {
+            return Err(TodoError::Conflict(
+                "操作状态在解除过程中发生变化，请刷新后重试".into(),
+            ));
+        }
+        tx.execute(
+            "UPDATE operations
+             SET status = 'resolved', resolved_at = ?1, resolved_by = ?2,
+                 resolution_reason = ?3, next_action = 'prepare_new_preview', updated_at = ?1
+             WHERE id = ?4 AND status = 'unknown'",
+            params![now, actor, reason, operation_id],
+        )?;
+        tx.commit()?;
+
+        self.get_operation(operation_id)?
+            .ok_or_else(|| TodoError::NotFound(format!("操作 {} 不存在", operation_id)))
     }
 
     /// 启动时把上次进程中断时仍处于 sending 的 outbox 标为 unknown，
@@ -1364,7 +1597,11 @@ impl Database {
             .query_row(
                 "SELECT o.id, o.kind, o.status, o.task_id, o.site_id, COALESCE(o.remote_id, ob.remote_id),
                         COALESCE(ob.remote_web_url, NULL), o.error_code, o.error_message, o.retryable,
-                        o.next_action, o.result_json, o.created_at, o.updated_at
+                        o.next_action, o.result_json, o.created_at, o.updated_at,
+                        COALESCE(o.resolved_at, ob.resolved_at),
+                        COALESCE(o.resolved_by, ob.resolved_by),
+                        COALESCE(o.resolution_reason, ob.resolution_reason),
+                        COALESCE(o.supersedes_operation_id, ob.supersedes_operation_id)
                  FROM operations o LEFT JOIN publish_outbox ob ON ob.operation_id = o.id
                  WHERE o.id = ?1",
                 params![id],
@@ -1386,6 +1623,10 @@ impl Database {
                             .and_then(|s| serde_json::from_str(&s).ok()),
                         created_at: row.get(12)?,
                         updated_at: row.get(13)?,
+                        resolved_at: row.get(14)?,
+                        resolved_by: row.get(15)?,
+                        resolution_reason: row.get(16)?,
+                        supersedes_operation_id: row.get(17)?,
                     })
                 },
             )
@@ -1397,7 +1638,11 @@ impl Database {
         let mut stmt = self.conn.prepare(
             "SELECT o.id, o.kind, o.status, o.task_id, o.site_id, COALESCE(o.remote_id, ob.remote_id),
                     ob.remote_web_url, o.error_code, o.error_message, o.retryable, o.next_action,
-                    o.result_json, o.created_at, o.updated_at
+                    o.result_json, o.created_at, o.updated_at,
+                    COALESCE(o.resolved_at, ob.resolved_at),
+                    COALESCE(o.resolved_by, ob.resolved_by),
+                    COALESCE(o.resolution_reason, ob.resolution_reason),
+                    COALESCE(o.supersedes_operation_id, ob.supersedes_operation_id)
              FROM operations o LEFT JOIN publish_outbox ob ON ob.operation_id = o.id
              ORDER BY o.updated_at DESC LIMIT ?1",
         )?;
@@ -1419,6 +1664,10 @@ impl Database {
                     .and_then(|s| serde_json::from_str(&s).ok()),
                 created_at: row.get(12)?,
                 updated_at: row.get(13)?,
+                resolved_at: row.get(14)?,
+                resolved_by: row.get(15)?,
+                resolution_reason: row.get(16)?,
+                supersedes_operation_id: row.get(17)?,
             })
         })?;
         let mut out = Vec::new();

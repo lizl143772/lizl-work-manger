@@ -38,7 +38,7 @@ const DEFAULT_TASK_TYPES: &[(&str, &str)] = &[
     ("misc", "其他"),
 ];
 
-const TASK_FIELDS: &str = "id,name,desc,status,closedReason,assignedTo,openedBy,execution,project,story,module,type,pri,estimate,consumed,left,estStarted,deadline,realStarted,finishedDate,closedDate,canceledDate,lastEditedDate,openedDate";
+const TASK_FIELDS: &str = "id,name,desc,status,closedReason,assignedTo,openedBy,finishedBy,closedBy,canceledBy,execution,project,story,module,type,pri,estimate,consumed,left,estStarted,deadline,realStarted,finishedDate,closedDate,canceledDate,lastEditedDate,openedDate";
 
 #[derive(Clone, Debug)]
 struct CliCommand {
@@ -318,6 +318,44 @@ impl ZenTaoAdapter for CliZenTaoAdapter {
             AdapterError::new("PARSE_ERROR", format!("task get 未返回任务 {}", remote_id))
         })?;
         Ok(parse_remote_task(value))
+    }
+
+    fn list_execution_tasks(
+        &self,
+        site: &SiteConfig,
+        execution_id: i64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<RemoteTaskPage, AdapterError> {
+        let args: Vec<String> = vec![
+            "task".into(),
+            "list".into(),
+            "--execution-id".into(),
+            execution_id.to_string(),
+            "--browse-type".into(),
+            "all".into(),
+            "--page".into(),
+            page.max(1).to_string(),
+            "--page-size".into(),
+            page_size.clamp(1, 1000).to_string(),
+            "--fields".into(),
+            TASK_FIELDS.into(),
+        ];
+        let data = self.run_json_value(Some(site), &args)?;
+        let items = extract_items(&data)
+            .into_iter()
+            .map(parse_remote_task)
+            .collect::<Vec<_>>();
+        let (total, has_more, truncated) = extract_pagination(&data, page, page_size, items.len());
+        Ok(RemoteTaskPage {
+            items,
+            page,
+            page_size,
+            total,
+            has_more,
+            truncated,
+            raw_meta: Some(data.clone()),
+        })
     }
 
     fn create_task(
@@ -947,6 +985,9 @@ fn parse_remote_task(value: &Value) -> RemoteTaskData {
         closed_reason: get_str(value, &["closedReason"]),
         assigned_to: extract_person(value, &["assignedTo"]),
         opened_by: extract_person(value, &["openedBy"]),
+        finished_by: extract_person(value, &["finishedBy"]),
+        closed_by: extract_person(value, &["closedBy"]),
+        canceled_by: extract_person(value, &["canceledBy"]),
         execution_id: get_i64(value, &["execution", "executionID"]),
         project_id: get_i64(value, &["project", "projectID"]),
         story_id: get_i64(value, &["story", "storyID"]),
