@@ -255,7 +255,9 @@ async function loadContent(includeRaw = false) {
   }
 }
 
-function enterEdit() {
+async function enterEdit() {
+  // 先确保已拿到后端归一化正文，避免 HTML 源在内容未加载时把原始 HTML 灌进 Vditor。
+  if (!contentView.value) await loadContent();
   mode.value = 'edit';
 }
 
