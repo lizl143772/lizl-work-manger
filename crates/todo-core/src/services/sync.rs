@@ -17,14 +17,13 @@ pub(crate) fn sync_now_impl(
     service: &WorkManagerService,
     input: SyncInput,
 ) -> ServiceResult<SyncOutcome> {
-    if service.is_syncing() {
-        // 单作业：手动操作不能叠加第二个拉取；明确告知正在运行。
+    if !service.try_begin_sync() {
+        // 单作业：手动/定时同步不能叠加第二个拉取；原子抢占失败即视为已有作业。
         return Err(
             ServiceError::new("SYNC_IN_PROGRESS", "已有同步作业正在运行，请等待完成")
                 .retryable(true),
         );
     }
-    service.set_syncing(true);
     let result = run_sync(service, input);
     service.set_syncing(false);
     service.refresh_sync_status();

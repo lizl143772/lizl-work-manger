@@ -591,3 +591,54 @@ fn local_delete_and_purge_are_not_revived_by_sync() {
 
     cleanup(&db);
 }
+
+#[test]
+fn only_one_sync_job_can_run_at_a_time() {
+    let page = FakePage {
+        items: vec![remote_task("40", "wait")],
+        total: Some(1),
+        has_more: false,
+    };
+    let adapter = FakeAdapter::new(vec![page]);
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    adapter.set_list_hook(Arc::new(move |page: u32| {
+        if page == 1 {
+            let _ = started_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+        }
+    }));
+
+    let (service, _adapter, db) = service_with(adapter, "single-job");
+    let site_id = configure_site(&service);
+
+    let first_service = service.clone();
+    let first_site = site_id.clone();
+    let first = thread::spawn(move || {
+        first_service.sync_now(SyncInput {
+            site_id: Some(first_site),
+            scope_id: None,
+            mode: Some("full".into()),
+        })
+    });
+
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("第一个同步应开始");
+    let second = service.sync_now(SyncInput {
+        site_id: Some(site_id),
+        scope_id: None,
+        mode: Some("full".into()),
+    });
+    assert_eq!(second.unwrap_err().code, "SYNC_IN_PROGRESS");
+
+    release_tx.send(()).unwrap();
+    let first = first.join().unwrap().expect("第一个同步应完成");
+    assert_eq!(first.state, "succeeded");
+
+    cleanup(&db);
+}

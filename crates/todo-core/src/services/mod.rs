@@ -810,12 +810,20 @@ impl WorkManagerService {
         self.state.lock().unwrap()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_syncing(&self, value: bool) {
         self.syncing.store(value, Ordering::SeqCst);
     }
 
     pub(crate) fn is_syncing(&self) -> bool {
         self.syncing.load(Ordering::SeqCst)
+    }
+
+    /// 原子抢占同步作业租约：只有一个调用者能开始，其余返回 false。
+    pub(crate) fn try_begin_sync(&self) -> bool {
+        self.syncing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
 
     pub(crate) fn update_sync_status(&self, outcome: &SyncOutcome) {

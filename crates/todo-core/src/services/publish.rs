@@ -280,6 +280,41 @@ pub(crate) fn publish_task_impl(
 
     {
         let guard = service.state_lock();
+
+        // 在真正写入 outbox 前再检查一次，关闭“检查后、写入前”的并发窗口：
+        // 同一 idempotency_key 只产生一个 operation；任务 revision/关联也不能被抢跑。
+        if let Some(row) = guard
+            .db
+            .find_outbox_by_key(&snap.space_id, &input.idempotency_key)?
+        {
+            if row.payload_hash != preview.preview_hash {
+                return Err(ServiceError::idempotency_conflict(
+                    "idempotency_key 已用于不同的发布内容",
+                ));
+            }
+            return Ok(outbox_to_result(&row, &guard.db));
+        }
+        if let Some(active) = guard
+            .db
+            .find_active_outbox_for_task(&snap.space_id, &task.id)?
+        {
+            return Err(ServiceError::conflict("任务已有未完成的发布操作")
+                .operation(active.operation_id)
+                .next("get_operation"));
+        }
+        let current = guard.db.get_task(&task.id)?;
+        if current.revision != preview.task_revision {
+            return Err(ServiceError::stale_revision(format!(
+                "任务在预览后被修改（revision {} → {}），请重新预览",
+                preview.task_revision, current.revision
+            )));
+        }
+        if let Some(link) = guard.db.get_link_for_task(&task.id)? {
+            if link.availability != "ignored" {
+                return Err(ServiceError::conflict("任务已关联远端，不能重复发布"));
+            }
+        }
+
         guard.db.insert_outbox(
             &operation_id,
             &snap.space_id,
