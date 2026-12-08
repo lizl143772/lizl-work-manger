@@ -74,24 +74,6 @@ const bindSiteId = ref('');
 const bindRemoteId = ref('');
 const binding = ref(false);
 
-watch(
-  () => task.value?.id,
-  (id, oldId) => {
-    noteBuffer.value = task.value?.personal_note ?? '';
-    if (id !== oldId) {
-      showRaw.value = false;
-      conflictDismissed.value = false;
-      contentView.value = null;
-      resetZentaoImages();
-      // 切到「阅读」先看内容；loadContent 会为纯本地空任务自动切到编辑。
-      mode.value = 'read';
-    }
-    loadFullTask();
-    loadContent();
-  },
-  { immediate: true }
-);
-
 async function savePersonalNote() {
   const t = task.value;
   if (!t) return;
@@ -213,6 +195,8 @@ const descBuffer = ref('');
 // 同步任务默认「阅读」，避免把远端 HTML 灌进 Vditor IR；本地新建/空正文默认「编辑」。
 const contentView = ref<TaskContentView | null>(null);
 const contentLoading = ref(false);
+/** 正文接口失败时保留抽屉并给出重试入口，不能因为加载失败让整个详情消失 */
+const contentError = ref<string | null>(null);
 const mode = ref<'read' | 'edit'>('read');
 const showRaw = ref(false);
 const conflictDismissed = ref(false);
@@ -256,6 +240,29 @@ function resetZentaoImages() {
   zentaoImageErrors.value = {};
   for (const key of Object.keys(imageRequestSeq)) delete imageRequestSeq[key];
 }
+
+// 任务切换：重置阅读/编辑态与图片缓存，再重新拉取全量详情与正文。
+// 必须放在它引用的 contentView/mode/showRaw/conflictDismissed/resetZentaoImages 之后：
+// immediate 回调在 setup 期间同步执行，提前注册会命中这些 const 的暂时性死区（TDZ），
+// 导致 TaskDetailDrawer 整个 setup 失败、抽屉无法打开。
+watch(
+  () => task.value?.id,
+  (id, oldId) => {
+    noteBuffer.value = task.value?.personal_note ?? '';
+    if (id !== oldId) {
+      showRaw.value = false;
+      conflictDismissed.value = false;
+      contentView.value = null;
+      contentError.value = null;
+      resetZentaoImages();
+      // 切到「阅读」先看内容；loadContent 会为纯本地空任务自动切到编辑。
+      mode.value = 'read';
+    }
+    loadFullTask();
+    loadContent();
+  },
+  { immediate: true }
+);
 
 function base64ToBlobUrl(base64: string, mime: string): string {
   const binary = atob(base64);
@@ -312,10 +319,12 @@ async function loadContent(includeRaw = false) {
   const seq = ++loadSeq;
   if (!id) {
     contentView.value = null;
+    contentError.value = null;
     contentLoading.value = false;
     return;
   }
   contentLoading.value = true;
+  contentError.value = null;
   try {
     const view = await api.getTaskContent(id, includeRaw);
     // 竞态守卫：请求期间可能已切换任务或发起了更新的一次加载，
@@ -332,9 +341,11 @@ async function loadContent(includeRaw = false) {
     if (!hasBody && !task.value?.remote && fmt !== 'html') {
       mode.value = 'edit';
     }
-  } catch {
+  } catch (e: any) {
     if (seq !== loadSeq || task.value?.id !== id) return;
     contentView.value = null;
+    const detail = e?.message ? String(e.message) : '';
+    contentError.value = detail ? `正文加载失败：${detail}` : '正文加载失败，请重试';
   } finally {
     // 只有最新请求才能关闭加载态；旧响应不能把新请求的 loading 提前清掉。
     if (seq === loadSeq && task.value?.id === id) contentLoading.value = false;
@@ -864,6 +875,16 @@ onBeforeUnmount(() => {
 
               <template v-if="mode === 'read'">
                 <div v-if="contentLoading" class="text-[12px] text-slate-400 py-2">加载正文…</div>
+                <div
+                  v-else-if="contentError"
+                  class="flex items-center gap-2 rounded-lg border border-rose-100 bg-rose-50 px-3 py-2 text-[12px] text-rose-600"
+                >
+                  <span class="flex-1">{{ contentError }}</span>
+                  <button
+                    @click="loadContent()"
+                    class="px-2 py-1 rounded-md text-[11px] text-white bg-rose-600 hover:bg-rose-700"
+                  >重试</button>
+                </div>
                 <div
                   v-else-if="readHtml"
                   class="prose prose-sm prose-slate max-w-none safe-content text-[13px]"
