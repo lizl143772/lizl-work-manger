@@ -9,11 +9,15 @@ use todo_core::models::agent::{
     UpdateProgressInput,
 };
 use todo_core::models::task::{CreateTaskInput, TaskQuery, TaskStatus};
-use todo_core::{resolve_app_db_path, ServiceError, WorkManagerService};
+use todo_core::{
+    resolve_app_db_path_strict, DbResolveOptions, ServiceError, WorkManagerService,
+};
 use wm_mcp::McpHandler;
 
 struct ParsedArgs {
     db: Option<PathBuf>,
+    dev: bool,
+    init: bool,
     json: bool,
     help: bool,
     subcommand: Option<String>,
@@ -24,6 +28,8 @@ struct ParsedArgs {
 fn parse_args() -> Result<ParsedArgs, String> {
     let mut out = ParsedArgs {
         db: None,
+        dev: false,
+        init: false,
         json: false,
         help: false,
         subcommand: None,
@@ -35,6 +41,8 @@ fn parse_args() -> Result<ParsedArgs, String> {
         match arg.as_str() {
             "-h" | "--help" => out.help = true,
             "--json" => out.json = true,
+            "--dev" => out.dev = true,
+            "--init" => out.init = true,
             "--db" => {
                 let val = args.next().ok_or("--db 需要路径参数")?;
                 out.db = Some(PathBuf::from(val));
@@ -84,7 +92,7 @@ fn print_usage() {
         "wm - lizl-work-manager CLI 与直连 stdio MCP 服务\n\
          \n\
          用法：\n\
-           wm [--db <path>] [--json] <子命令> [参数]\n\
+           wm [--db <path>] [--dev] [--init] [--json] <子命令> [参数]\n\
          \n\
          子命令：\n\
            mcp                                    启动直连 SQLite 的 MCP stdio 服务\n\
@@ -100,18 +108,31 @@ fn print_usage() {
            list-agents                            列出所有已注册 Agent\n\
            list-projects                          列出项目\n\
          \n\
-         数据库路径优先级：--db > WM_DB_PATH > db_path.txt > %APPDATA%\\com.lizl.workmanager\\data\\tasks.db"
+         数据库路径优先级：--db > WM_DB_PATH > db_path.txt > (--dev: data/tasks.dev.db) > %APPDATA%\\com.lizl.workmanager\\data\\tasks.db\n\
+         默认拒绝不存在的库路径，初始化新库需显式加 --init。"
     );
 }
 
-fn open_service(db_override: Option<&std::path::Path>) -> Result<Arc<WorkManagerService>, String> {
-    let db_path = resolve_app_db_path(db_override);
-    if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建数据库目录失败：{e}"))?;
+fn open_service(parsed: &ParsedArgs) -> Result<Arc<WorkManagerService>, String> {
+    let resolved = resolve_app_db_path_strict(DbResolveOptions {
+        explicit_db: parsed.db.as_deref(),
+        dev_mode: parsed.dev,
+        init_new: parsed.init,
+    })?;
+    eprintln!(
+        "[wm] 数据库 ({}): {}",
+        resolved.source,
+        resolved.path.display()
+    );
+    if parsed.init {
+        if let Some(parent) = resolved.path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建数据库目录失败：{e}"))?;
+        }
     }
     let adapter: Arc<dyn todo_core::ZenTaoAdapter> = Arc::new(CliZenTaoAdapter::new());
-    let service = WorkManagerService::open(&db_path, adapter)
-        .map_err(|e| format!("打开数据库 {} 失败：{}", db_path.display(), e))?;
+    let service = WorkManagerService::open(&resolved.path, adapter)
+        .map_err(|e| format!("打开数据库 {} 失败：{}", resolved.path.display(), e))?;
     Ok(Arc::new(service))
 }
 
@@ -430,7 +451,7 @@ fn main() {
         return;
     }
 
-    let service = match open_service(parsed.db.as_deref()) {
+    let service = match open_service(&parsed) {
         Ok(s) => s,
         Err(e) => {
             if parsed.json {

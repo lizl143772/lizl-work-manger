@@ -208,15 +208,30 @@ pub fn run() {
                 let _ = handle.emit("wm:data-changed", reason.to_string());
             }));
 
+            let shutdown = Arc::new(AtomicBool::new(false));
+
             // 外部进程（如独立 wm CLI / wm mcp）写入检测：每 2 秒检查 PRAGMA data_version，
-            // 只有其他连接修改了数据库才递增，避免高频全量重查。
+            // 只有其他连接修改了数据库才递增，避免高频全量重查；切库时按 generation 重建基线，
+            // 并复用 shutdown 信号在应用退出时干净结束。
             {
                 let watch_service = service.clone();
                 let watch_handle = app.handle().clone();
+                let watch_shutdown = shutdown.clone();
                 std::thread::spawn(move || {
+                    let (_, mut last_gen) = watch_service.space_identity();
                     let mut last_ver = watch_service.data_version().unwrap_or(0);
                     loop {
                         std::thread::sleep(Duration::from_secs(2));
+                        if watch_shutdown.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let (_, cur_gen) = watch_service.space_identity();
+                        if cur_gen != last_gen {
+                            last_gen = cur_gen;
+                            last_ver = watch_service.data_version().unwrap_or(0);
+                            let _ = watch_handle.emit("wm:data-changed", "data-space-changed");
+                            continue;
+                        }
                         if let Ok(ver) = watch_service.data_version() {
                             if ver != last_ver {
                                 last_ver = ver;
@@ -275,7 +290,6 @@ pub fn run() {
                 instance_id: Some(instance_id.clone()),
             });
 
-            let shutdown = Arc::new(AtomicBool::new(false));
             let handler = Arc::new(McpHandler::new(service.clone()));
             match wm_mcp::http::start(
                 handler,

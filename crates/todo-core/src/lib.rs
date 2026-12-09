@@ -5,7 +5,10 @@ pub mod models;
 pub mod services;
 pub mod storage;
 
-pub use db_path::{default_release_db_path, load_configured_db_path, resolve_app_db_path};
+pub use db_path::{
+    default_dev_db_path, default_release_db_path, load_configured_db_path, resolve_app_db_path,
+    resolve_app_db_path_strict, DbResolveOptions, ResolvedDbPath,
+};
 pub use error::{Result, TodoError};
 pub use integrations::{
     AdapterError, FetchedRemoteFile, RemoteFileMetadata, RemoteFilePrincipal, RemoteFileProbe,

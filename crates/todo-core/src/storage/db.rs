@@ -491,10 +491,13 @@ impl Database {
         self.get_task(&id)
     }
 
-    pub fn update_task_status(&self, id: &str, status: TaskStatus) -> Result<Task> {
-        let task = self.get_task(id)?;
+    pub(crate) fn apply_status_transition_row(
+        &self,
+        task: &Task,
+        status: TaskStatus,
+        now_dt: chrono::DateTime<Utc>,
+    ) -> Result<()> {
         let status_str = status.to_string();
-        let now_dt = Utc::now();
         let now = now_dt.to_rfc3339();
 
         let completed_at = if status == TaskStatus::Completed {
@@ -525,8 +528,14 @@ impl Database {
 
         self.conn.execute(
             "UPDATE tasks SET status = ?1, completed_at = ?2, started_at = ?3, time_spent = ?4, updated_at = ?5, revision = revision + 1 WHERE id = ?6",
-            params![status_str, completed_at, started_at, time_spent, now, id],
+            params![status_str, completed_at, started_at, time_spent, now, task.id],
         )?;
+        Ok(())
+    }
+
+    pub fn update_task_status(&self, id: &str, status: TaskStatus) -> Result<Task> {
+        let task = self.get_task(id)?;
+        self.apply_status_transition_row(&task, status, Utc::now())?;
         self.get_task(id)
     }
 

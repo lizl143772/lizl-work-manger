@@ -1,5 +1,5 @@
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
 use crate::error::{Result, TodoError};
@@ -10,6 +10,35 @@ use crate::models::agent::{
 };
 use crate::models::task::{Task, TaskStatus};
 use crate::storage::db::Database;
+
+struct ImmediateTx<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> ImmediateTx<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ImmediateTx<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
 
 pub fn validate_stage(stage: &str) -> Result<()> {
     if VALID_STAGES.contains(&stage) {
@@ -89,22 +118,17 @@ impl Database {
         Ok(ver)
     }
 
-    /// 写入一条任务活动日志。
-    pub fn record_activity(
+    /// 在当前连接（或已开启的写事务）内插入一条任务活动日志。
+    fn insert_activity_row(
         &self,
         task_id: &str,
         actor: &str,
         kind: &str,
         message: Option<&str>,
         progress: Option<i32>,
+        now: &str,
     ) -> Result<TaskActivity> {
-        let actor = require_actor(actor)?;
-        validate_activity_kind(kind)?;
-        if let Some(p) = progress {
-            validate_progress(p)?;
-        }
         let id = Uuid::new_v4().to_string();
-        let now = Utc::now().to_rfc3339();
         let msg = message
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -119,15 +143,33 @@ impl Database {
         Ok(TaskActivity {
             id,
             task_id: task_id.to_string(),
-            actor,
+            actor: actor.to_string(),
             kind: kind.to_string(),
             message: msg,
             progress,
-            created_at: now,
+            created_at: now.to_string(),
         })
     }
 
-    /// 按时间正序查询任务的活动时间线。
+    /// 写入一条任务活动日志。
+    pub fn record_activity(
+        &self,
+        task_id: &str,
+        actor: &str,
+        kind: &str,
+        message: Option<&str>,
+        progress: Option<i32>,
+    ) -> Result<TaskActivity> {
+        let actor = require_actor(actor)?;
+        validate_activity_kind(kind)?;
+        if let Some(p) = progress {
+            validate_progress(p)?;
+        }
+        let now = Utc::now().to_rfc3339();
+        self.insert_activity_row(task_id, &actor, kind, message, progress, &now)
+    }
+
+    /// 查询任务的最新 N 条活动时间线（按时间正序返回）。
     pub fn list_task_activities(
         &self,
         task_id: &str,
@@ -138,7 +180,7 @@ impl Database {
             "SELECT id, task_id, actor, kind, message, progress, created_at
              FROM task_activity
              WHERE task_id = ?1
-             ORDER BY created_at ASC
+             ORDER BY created_at DESC, rowid DESC
              LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![task_id, limit], |row| {
@@ -156,6 +198,7 @@ impl Database {
         for item in rows {
             out.push(item?);
         }
+        out.reverse();
         Ok(out)
     }
 
@@ -171,7 +214,7 @@ impl Database {
             "SELECT id, task_id, actor, kind, message, progress, created_at
              FROM task_activity
              WHERE actor = ?1
-             ORDER BY created_at DESC
+             ORDER BY created_at DESC, rowid DESC
              LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![agent, limit], |row| {
@@ -192,23 +235,14 @@ impl Database {
         Ok(out)
     }
 
-    /// 更新或注册 Agent 心跳状态。
-    pub fn upsert_agent_heartbeat(&self, input: HeartbeatInput) -> Result<AgentInfo> {
-        let name = require_actor(&input.agent)?;
-        let status = match input.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(s) => {
-                validate_agent_status(s)?;
-                Some(s.to_string())
-            }
-            None => None,
-        };
-        if let Some(ref tid) = input.current_task_id {
-            if !tid.trim().is_empty() {
-                let _ = self.get_task(tid.trim())?;
-            }
-        }
-        let now = Utc::now().to_rfc3339();
-
+    fn upsert_agent_row(
+        &self,
+        name: &str,
+        role: Option<&str>,
+        status: Option<&str>,
+        current_task_id: Option<&str>,
+        now: &str,
+    ) -> Result<()> {
         let existing: Option<(String, String, Option<String>)> = self
             .conn
             .query_row(
@@ -219,16 +253,14 @@ impl Database {
             .optional()?;
 
         if let Some((old_role, old_status, old_task_id)) = existing {
-            let role = input
-                .role
-                .as_deref()
+            let next_role = role
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
                 .unwrap_or(old_role);
-            let next_status = status.unwrap_or(old_status);
-            let current_task_id = match input.current_task_id {
-                Some(ref t) if t.trim().is_empty() => None,
+            let next_status = status.map(|s| s.to_string()).unwrap_or(old_status);
+            let next_task_id = match current_task_id {
+                Some(t) if t.trim().is_empty() => None,
                 Some(t) => Some(t.trim().to_string()),
                 None => old_task_id,
             };
@@ -236,28 +268,50 @@ impl Database {
                 "UPDATE agents
                  SET role = ?1, status = ?2, current_task_id = ?3, last_heartbeat_at = ?4, updated_at = ?5
                  WHERE name = ?6",
-                params![role, next_status, current_task_id, now, now, name],
+                params![next_role, next_status, next_task_id, now, now, name],
             )?;
         } else {
-            let role = input
-                .role
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .to_string();
-            let next_status = status.unwrap_or_else(|| "idle".to_string());
-            let current_task_id = input
-                .current_task_id
-                .as_deref()
+            let next_role = role.map(str::trim).unwrap_or("").to_string();
+            let next_status = status.unwrap_or("idle").to_string();
+            let next_task_id = current_task_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
             self.conn.execute(
                 "INSERT INTO agents (name, role, status, current_task_id, last_heartbeat_at, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![name, role, next_status, current_task_id, now, now, now],
+                params![name, next_role, next_status, next_task_id, now, now, now],
             )?;
         }
+        Ok(())
+    }
+
+    /// 更新或注册 Agent 心跳状态（跨连接写事务）。
+    pub fn upsert_agent_heartbeat(&self, input: HeartbeatInput) -> Result<AgentInfo> {
+        let name = require_actor(&input.agent)?;
+        let status = match input.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => {
+                validate_agent_status(s)?;
+                Some(s.to_string())
+            }
+            None => None,
+        };
+
+        let tx = ImmediateTx::begin(&self.conn)?;
+        if let Some(ref tid) = input.current_task_id {
+            if !tid.trim().is_empty() {
+                let _ = self.get_task(tid.trim())?;
+            }
+        }
+        let now = Utc::now().to_rfc3339();
+        self.upsert_agent_row(
+            &name,
+            input.role.as_deref(),
+            status.as_deref(),
+            input.current_task_id.as_deref(),
+            &now,
+        )?;
+        tx.commit()?;
 
         self.get_agent(&name)
     }
@@ -329,7 +383,7 @@ impl Database {
         Ok(out)
     }
 
-    /// Bot 认领任务：设 assignee=agent, stage=planning(默认), 状态若为 todo 则走 update_task_status 转为 in_progress。
+    /// Bot 认领任务（跨连接写事务：锁内重读任务并原子提交状态、字段、agent 与活动）。
     pub fn claim_task(&self, input: ClaimTaskInput) -> Result<Task> {
         let agent = require_actor(&input.agent)?;
         let stage = input
@@ -341,6 +395,7 @@ impl Database {
             .to_string();
         validate_stage(&stage)?;
 
+        let tx = ImmediateTx::begin(&self.conn)?;
         let task = self.get_task(&input.task_id)?;
         if task.deleted_at.is_some() {
             return Err(TodoError::ValidationError(
@@ -348,35 +403,39 @@ impl Database {
             ));
         }
 
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
         if task.status == TaskStatus::Todo {
-            self.update_task_status(&input.task_id, TaskStatus::InProgress)?;
+            self.apply_status_transition_row(&task, TaskStatus::InProgress, now_dt)?;
         }
 
-        let now = Utc::now().to_rfc3339();
         self.conn.execute(
             "UPDATE tasks SET assignee = ?1, stage = ?2, updated_at = ?3, revision = revision + 1 WHERE id = ?4",
             params![agent, stage, now, input.task_id],
         )?;
 
-        self.upsert_agent_heartbeat(HeartbeatInput {
-            agent: agent.clone(),
-            role: None,
-            status: Some("working".to_string()),
-            current_task_id: Some(input.task_id.clone()),
-        })?;
+        self.upsert_agent_row(
+            &agent,
+            None,
+            Some("working"),
+            Some(&input.task_id),
+            &now,
+        )?;
 
-        self.record_activity(
+        self.insert_activity_row(
             &input.task_id,
             &agent,
             "claim",
             input.message.as_deref().or(Some("认领任务")),
             Some(task.progress),
+            &now,
         )?;
 
+        tx.commit()?;
         self.get_task(&input.task_id)
     }
 
-    /// Bot 更新任务进度与阶段。
+    /// Bot 更新任务进度与阶段（跨连接写事务：锁内重读，避免并发覆盖）。
     pub fn update_progress(&self, input: UpdateProgressInput) -> Result<Task> {
         let agent = require_actor(&input.agent)?;
         if input.progress.is_none() && input.stage.is_none() && input.message.is_none() {
@@ -395,12 +454,16 @@ impl Database {
             None => None,
         };
 
+        let tx = ImmediateTx::begin(&self.conn)?;
         let task = self.get_task(&input.task_id)?;
         if task.deleted_at.is_some() {
             return Err(TodoError::ValidationError(
                 "Cannot update progress of a deleted task".into(),
             ));
         }
+
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
 
         if task.status == TaskStatus::Todo
             && (input.progress.unwrap_or(0) > 0
@@ -409,12 +472,11 @@ impl Database {
                     .map(|s| s != "waiting_owner")
                     .unwrap_or(false))
         {
-            self.update_task_status(&input.task_id, TaskStatus::InProgress)?;
+            self.apply_status_transition_row(&task, TaskStatus::InProgress, now_dt)?;
         }
 
         let final_progress = input.progress.unwrap_or(task.progress);
         let final_stage = next_stage.clone().or(task.stage.clone());
-        let now = Utc::now().to_rfc3339();
 
         self.conn.execute(
             "UPDATE tasks SET progress = ?1, stage = ?2, updated_at = ?3, revision = revision + 1 WHERE id = ?4",
@@ -426,30 +488,33 @@ impl Database {
         } else {
             "working"
         };
-        self.upsert_agent_heartbeat(HeartbeatInput {
-            agent: agent.clone(),
-            role: None,
-            status: Some(agent_status.to_string()),
-            current_task_id: Some(input.task_id.clone()),
-        })?;
+        self.upsert_agent_row(
+            &agent,
+            None,
+            Some(agent_status),
+            Some(&input.task_id),
+            &now,
+        )?;
 
         let kind = if input.progress.is_some() {
             "progress"
         } else {
             "stage"
         };
-        self.record_activity(
+        self.insert_activity_row(
             &input.task_id,
             &agent,
             kind,
             input.message.as_deref(),
             Some(final_progress),
+            &now,
         )?;
 
+        tx.commit()?;
         self.get_task(&input.task_id)
     }
 
-    /// Bot 写入活动日志。
+    /// Bot 写入活动日志（跨连接写事务）。
     pub fn log_activity(&self, input: LogActivityInput) -> Result<TaskActivity> {
         let agent = require_actor(&input.agent)?;
         let msg = input.message.trim();
@@ -466,27 +531,24 @@ impl Database {
             .unwrap_or("log");
         validate_activity_kind(kind)?;
 
+        let tx = ImmediateTx::begin(&self.conn)?;
         let task = self.get_task(&input.task_id)?;
-        let activity = self.record_activity(
+        let now = Utc::now().to_rfc3339();
+        let activity = self.insert_activity_row(
             &input.task_id,
             &agent,
             kind,
             Some(msg),
             Some(task.progress),
+            &now,
         )?;
-
-        // 顺带刷新心跳（若 Agent 已存在或首次发言）
-        let _ = self.upsert_agent_heartbeat(HeartbeatInput {
-            agent,
-            role: None,
-            status: None,
-            current_task_id: None,
-        });
+        self.upsert_agent_row(&agent, None, None, None, &now)?;
+        tx.commit()?;
 
         Ok(activity)
     }
 
-    /// Bot 请求主人确认：stage=waiting_owner, assignee=me，并记录活动。
+    /// Bot 请求主人确认（跨连接写事务：stage=waiting_owner, assignee=me）。
     pub fn request_owner(&self, input: RequestOwnerInput) -> Result<Task> {
         let agent = require_actor(&input.agent)?;
         let msg = input.message.trim();
@@ -496,6 +558,7 @@ impl Database {
             ));
         }
 
+        let tx = ImmediateTx::begin(&self.conn)?;
         let task = self.get_task(&input.task_id)?;
         if task.deleted_at.is_some() {
             return Err(TodoError::ValidationError(
@@ -509,27 +572,30 @@ impl Database {
             params![now, input.task_id],
         )?;
 
-        // 若该任务是此 Bot 当前任务，Bot 置为 idle（等待主人处理）
-        let _ = self.conn.execute(
+        self.conn.execute(
             "UPDATE agents SET status = 'idle', last_heartbeat_at = ?1, updated_at = ?1
              WHERE name = ?2 AND current_task_id = ?3",
             params![now, agent, input.task_id],
-        );
+        )?;
 
-        self.record_activity(
+        self.insert_activity_row(
             &input.task_id,
             &agent,
             "request_owner",
             Some(msg),
             Some(task.progress),
+            &now,
         )?;
 
+        tx.commit()?;
         self.get_task(&input.task_id)
     }
 
-    /// Bot 标记任务完成：走统一的 update_task_status(Completed)，并设 progress=100, stage=done。
+    /// Bot 标记任务完成（跨连接写事务：锁内走统一状态转换并原子提交）。
     pub fn complete_task(&self, input: CompleteTaskInput) -> Result<Task> {
         let agent = require_actor(&input.agent)?;
+
+        let tx = ImmediateTx::begin(&self.conn)?;
         let task = self.get_task(&input.task_id)?;
         if task.deleted_at.is_some() {
             return Err(TodoError::ValidationError(
@@ -537,28 +603,31 @@ impl Database {
             ));
         }
 
-        self.update_task_status(&input.task_id, TaskStatus::Completed)?;
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+        self.apply_status_transition_row(&task, TaskStatus::Completed, now_dt)?;
 
-        let now = Utc::now().to_rfc3339();
         self.conn.execute(
             "UPDATE tasks SET progress = 100, stage = 'done', updated_at = ?1, revision = revision + 1 WHERE id = ?2",
             params![now, input.task_id],
         )?;
 
-        let _ = self.conn.execute(
+        self.conn.execute(
             "UPDATE agents SET status = 'idle', current_task_id = NULL, last_heartbeat_at = ?1, updated_at = ?1
              WHERE name = ?2 AND current_task_id = ?3",
             params![now, agent, input.task_id],
-        );
+        )?;
 
-        self.record_activity(
+        self.insert_activity_row(
             &input.task_id,
             &agent,
             "complete",
             input.message.as_deref().or(Some("任务完成")),
             Some(100),
+            &now,
         )?;
 
+        tx.commit()?;
         self.get_task(&input.task_id)
     }
 
@@ -779,5 +848,216 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }
-}
 
+    #[test]
+    fn dual_connection_updates_do_not_clobber_each_other() {
+        let (db1, dir) = temp_db("dual_conn");
+        let db_path = dir.join("tasks.db");
+        let db2 = Database::new(&db_path).expect("second connection");
+
+        let task = db1
+            .create_task(CreateTaskInput {
+                title: "双连接并发更新".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        db1.claim_task(ClaimTaskInput {
+            task_id: task.id.clone(),
+            agent: "bot-a".into(),
+            stage: Some("planning".into()),
+            message: None,
+        })
+        .unwrap();
+
+        let p1 = db_path.clone();
+        let p2 = db_path.clone();
+        let tid1 = task.id.clone();
+        let tid2 = task.id.clone();
+
+        let h1 = std::thread::spawn(move || {
+            let d = Database::new(&p1).unwrap();
+            d.update_progress(UpdateProgressInput {
+                task_id: tid1,
+                agent: "bot-a".into(),
+                progress: Some(75),
+                stage: None,
+                message: Some("更新进度".into()),
+            })
+            .unwrap();
+        });
+        let h2 = std::thread::spawn(move || {
+            let d = Database::new(&p2).unwrap();
+            d.update_progress(UpdateProgressInput {
+                task_id: tid2,
+                agent: "bot-b".into(),
+                progress: None,
+                stage: Some("testing".into()),
+                message: Some("切换阶段".into()),
+            })
+            .unwrap();
+        });
+        h1.join().unwrap();
+        h2.join().unwrap();
+
+        let final_task = db2.get_task(&task.id).unwrap();
+        assert_eq!(final_task.progress, 75, "progress 不得被只改 stage 的连接覆盖");
+        assert_eq!(
+            final_task.stage.as_deref(),
+            Some("testing"),
+            "stage 不得被只改 progress 的连接覆盖"
+        );
+
+        drop(db1);
+        drop(db2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failure_mid_operation_rolls_back_atomically() {
+        let (db, dir) = temp_db("rollback");
+        let task = db
+            .create_task(CreateTaskInput {
+                title: "失败回滚测试".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 注入失败：task_activity 插入前强制 ABORT，验证 claim_task 整体回滚
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_activity_insert BEFORE INSERT ON task_activity
+                 BEGIN
+                   SELECT RAISE(ABORT, 'injected activity failure');
+                 END;",
+            )
+            .unwrap();
+
+        let err = db
+            .claim_task(ClaimTaskInput {
+                task_id: task.id.clone(),
+                agent: "dev-bot".into(),
+                stage: Some("developing".into()),
+                message: Some("应整体回滚".into()),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("injected activity failure"));
+
+        let after = db.get_task(&task.id).unwrap();
+        assert_eq!(after.status, TaskStatus::Todo, "status 不得部分提交");
+        assert_eq!(after.assignee, "me", "assignee 不得部分提交");
+        assert_eq!(after.stage, None, "stage 不得部分提交");
+        assert_eq!(after.started_at, None, "started_at 不得部分提交");
+        assert!(db.list_agents().unwrap().is_empty(), "agents 不得部分提交");
+        assert!(
+            db.list_task_activities(&task.id, None).unwrap().is_empty(),
+            "task_activity 应为空"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn timeline_returns_latest_n_in_chronological_order() {
+        let (db, dir) = temp_db("timeline_latest");
+        let task = db
+            .create_task(CreateTaskInput {
+                title: "时间线截断".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        for i in 1..=5 {
+            db.log_activity(LogActivityInput {
+                task_id: task.id.clone(),
+                agent: "bot".into(),
+                message: format!("msg-{i}"),
+                kind: None,
+            })
+            .unwrap();
+        }
+
+        let latest_two = db.list_task_activities(&task.id, Some(2)).unwrap();
+        assert_eq!(latest_two.len(), 2);
+        assert_eq!(latest_two[0].message.as_deref(), Some("msg-4"));
+        assert_eq!(latest_two[1].message.as_deref(), Some("msg-5"));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_v16_tasks_survive_v17_migration_and_failed_v17_rolls_back() {
+        let (db, dir) = temp_db("legacy_v16_v17");
+        let db_path = dir.join("tasks.db");
+        let existing = db
+            .create_task(CreateTaskInput {
+                title: "旧库已有任务".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(db);
+
+        // 模拟真实 v16 库：移除 v17 列/表/迁移记录
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_tasks_assignee;
+             DROP INDEX IF EXISTS idx_tasks_stage;
+             ALTER TABLE tasks DROP COLUMN assignee;
+             ALTER TABLE tasks DROP COLUMN source;
+             ALTER TABLE tasks DROP COLUMN progress;
+             ALTER TABLE tasks DROP COLUMN stage;
+             ALTER TABLE tasks DROP COLUMN external_ref;
+             DROP TABLE IF EXISTS agents;
+             DROP TABLE IF EXISTS task_activity;
+             DELETE FROM schema_migrations WHERE version >= 17;",
+        )
+        .unwrap();
+
+        // 1. 注入 v17 中途失败：先建一个与 v17 冲突的同名视图/表结构？
+        //    更直接：用同名表 `agents` 带错误列（无 name）不会触发 IF NOT EXISTS，
+        //    改建一个名为 `agents` 的 VIEW 使 `CREATE TABLE IF NOT EXISTS agents` 或后续索引失败，
+        //    或者建一个同名索引 `idx_tasks_stage`? `IF NOT EXISTS` 会跳过。
+        //    建一个 `BEFORE INSERT ON schema_migrations` 触发器在插入 17 时报错，验证整批 DDL 回滚！
+        conn.execute_batch(
+            "CREATE TRIGGER fail_v17 BEFORE INSERT ON schema_migrations
+             WHEN NEW.version = 17
+             BEGIN
+               SELECT RAISE(ABORT, 'injected v17 failure');
+             END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        assert!(Database::new(&db_path).is_err(), "v17 失败应返回错误");
+        let conn = Connection::open(&db_path).unwrap();
+        let ver: i32 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 16, "迁移失败后 schema_migrations 应保持 16");
+        let has_assignee: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = 'assignee'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+            > 0;
+        assert!(!has_assignee, "v17 失败回滚后 tasks.assignee 不应残留");
+        conn.execute_batch("DROP TRIGGER fail_v17;").unwrap();
+        drop(conn);
+
+        // 2. 移除故障后正常升级到 v17，旧任务获得安全默认值
+        let upgraded = Database::new(&db_path).expect("upgrade v16 -> v17");
+        let migrated_task = upgraded.get_task(&existing.id).unwrap();
+        assert_eq!(migrated_task.title, "旧库已有任务");
+        assert_eq!(migrated_task.assignee, "me");
+        assert_eq!(migrated_task.source, "me");
+        assert_eq!(migrated_task.progress, 0);
+        assert_eq!(migrated_task.stage, None);
+        assert_eq!(migrated_task.external_ref, None);
+
+        drop(upgraded);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

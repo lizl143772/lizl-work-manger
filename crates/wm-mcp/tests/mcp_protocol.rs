@@ -950,3 +950,42 @@ fn all_write_tools_require_space_binding() {
     }
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
+
+#[test]
+fn direct_mode_allows_local_agent_writes_but_keeps_remote_permissions_closed() {
+    let (service, db) = setup(McpPermissions::default());
+    let handler = McpHandler::new_direct(service.clone());
+
+    let listed = rpc(&handler, 1, "tools/list", json!({}));
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"wm_create_task"));
+    assert!(names.contains(&"wm_claim_task"));
+    assert!(names.contains(&"wm_update_progress"));
+    assert!(names.contains(&"wm_request_owner"));
+    assert!(!names.contains(&"wm_sync_now"));
+    assert!(!names.contains(&"wm_publish_task"));
+
+    let created = call(&handler, 2, "wm_create_task", json!({"title":"direct task","agent":"bot-a"}));
+    assert_ne!(created["result"]["isError"], true);
+    let task_id = created["result"]["structuredContent"]["task"]["id"].as_str().unwrap().to_string();
+
+    let claimed = call(&handler, 3, "wm_claim_task", json!({"task_id": task_id, "agent":"bot-a"}));
+    assert_ne!(claimed["result"]["isError"], true);
+
+    for (id, name, args) in [
+        (10, "wm_sync_now", json!({})),
+        (11, "wm_publish_task", json!({"preview_id":"p","preview_hash":"h","idempotency_key":"k"})),
+        (12, "wm_resolve_unknown_operation", json!({"operation_id":"o","expected_revision":1,"confirmed_not_created":true,"reason":"r"})),
+    ] {
+        let res = call(&handler, id, name, args);
+        assert_eq!(res["result"]["isError"], true, "{name} 在 direct 模式下仍应受权限拒绝");
+        assert_eq!(res["result"]["structuredContent"]["error"]["code"], "FORBIDDEN");
+    }
+
+    let _ = std::fs::remove_dir_all(db.parent().unwrap());
+}
