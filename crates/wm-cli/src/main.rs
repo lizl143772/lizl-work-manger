@@ -131,8 +131,12 @@ fn open_service(parsed: &ParsedArgs) -> Result<Arc<WorkManagerService>, String> 
         }
     }
     let adapter: Arc<dyn todo_core::ZenTaoAdapter> = Arc::new(CliZenTaoAdapter::new());
-    let service = WorkManagerService::open(&resolved.path, adapter)
-        .map_err(|e| format!("打开数据库 {} 失败：{}", resolved.path.display(), e))?;
+    let service = if parsed.init {
+        WorkManagerService::open(&resolved.path, adapter)
+    } else {
+        WorkManagerService::open_existing(&resolved.path, adapter)
+    }
+    .map_err(|e| format!("打开数据库 {} 失败：{}", resolved.path.display(), e))?;
     Ok(Arc::new(service))
 }
 

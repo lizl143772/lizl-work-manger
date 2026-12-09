@@ -434,6 +434,14 @@ impl WorkManagerService {
         Self::open_with_registry(path, adapter, None)
     }
 
+    /// 仅打开已存在的数据库（不含 SQLITE_OPEN_CREATE），防止失效路径在检查与打开之间新建空库。
+    pub fn open_existing<P: AsRef<Path>>(
+        path: P,
+        adapter: Arc<dyn ZenTaoAdapter>,
+    ) -> ServiceResult<Self> {
+        Self::open_with_registry_and_create(path, adapter, None, false, false)
+    }
+
     pub fn open_with_registry<P: AsRef<Path>>(
         path: P,
         adapter: Arc<dyn ZenTaoAdapter>,
@@ -450,6 +458,22 @@ impl WorkManagerService {
         registry_path: Option<PathBuf>,
         allow_clone_new_identity: bool,
     ) -> ServiceResult<Self> {
+        Self::open_with_registry_and_create(
+            path,
+            adapter,
+            registry_path,
+            allow_clone_new_identity,
+            true,
+        )
+    }
+
+    fn open_with_registry_and_create<P: AsRef<Path>>(
+        path: P,
+        adapter: Arc<dyn ZenTaoAdapter>,
+        registry_path: Option<PathBuf>,
+        allow_clone_new_identity: bool,
+        create: bool,
+    ) -> ServiceResult<Self> {
         let path = normalize_path(path.as_ref());
         let plan = plan_target(
             registry_path.as_deref(),
@@ -460,7 +484,7 @@ impl WorkManagerService {
         )?;
 
         // 先打开但不恢复中断状态：克隆重置需要看到原始 sending/running。
-        let mut state = Self::open_space(&path, false)?;
+        let mut state = Self::open_space_with_create(&path, false, create)?;
         let actual_clone =
             registry_conflict_at(registry_path.as_deref(), &state.space_id, &path).is_some();
         let needs_reset = plan.clone || actual_clone;
@@ -511,8 +535,16 @@ impl WorkManagerService {
     }
 
     fn open_space(path: &Path, recover: bool) -> ServiceResult<DataSpace> {
+        Self::open_space_with_create(path, recover, true)
+    }
+
+    fn open_space_with_create(
+        path: &Path,
+        recover: bool,
+        create: bool,
+    ) -> ServiceResult<DataSpace> {
         let path = normalize_path(path);
-        let db = Database::new(&path)?;
+        let db = Database::open_with_options(&path, create)?;
         if recover {
             // 打开旧库时恢复中断状态：不假装旧作业还在运行。
             let _ = db.recover_interrupted_outbox();

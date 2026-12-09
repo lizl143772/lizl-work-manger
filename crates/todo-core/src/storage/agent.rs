@@ -11,13 +11,13 @@ use crate::models::agent::{
 use crate::models::task::{Task, TaskStatus};
 use crate::storage::db::Database;
 
-struct ImmediateTx<'a> {
+pub(crate) struct ImmediateTx<'a> {
     conn: &'a Connection,
     committed: bool,
 }
 
 impl<'a> ImmediateTx<'a> {
-    fn begin(conn: &'a Connection) -> Result<Self> {
+    pub(crate) fn begin(conn: &'a Connection) -> Result<Self> {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         Ok(Self {
             conn,
@@ -25,7 +25,7 @@ impl<'a> ImmediateTx<'a> {
         })
     }
 
-    fn commit(mut self) -> Result<()> {
+    pub(crate) fn commit(mut self) -> Result<()> {
         self.conn.execute_batch("COMMIT")?;
         self.committed = true;
         Ok(())
@@ -1058,6 +1058,72 @@ mod tests {
         assert_eq!(migrated_task.external_ref, None);
 
         drop(upgraded);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn desktop_update_task_status_and_cli_claim_interleave_cleanly() {
+        let (db_cli, dir) = temp_db("interleave_status_claim");
+        let db_path = dir.join("tasks.db");
+        let task = db_cli
+            .create_task(CreateTaskInput {
+                title: "桌面状态更新与 CLI 认领交错".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 1. CLI 连接先开启 BEGIN IMMEDIATE 写锁并执行认领逻辑（写入 in_progress 与 started_at），
+        //    在 COMMIT 前先唤醒桌面线程调用 update_task_status(Completed)。
+        //    桌面端若在事务外先读后写，会读到 started_at=None 并覆盖 CLI 刚写入的 started_at；
+        //    改为 BEGIN IMMEDIATE 后，桌面端必须等 CLI COMMIT 后再重读最新快照。
+        db_cli.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let cli_started = (Utc::now() - chrono::Duration::minutes(12)).to_rfc3339();
+        db_cli
+            .conn
+            .execute(
+                "UPDATE tasks SET status = 'in_progress', started_at = ?1, assignee = 'dev-bot', stage = 'developing', revision = revision + 1 WHERE id = ?2",
+                params![cli_started, task.id],
+            )
+            .unwrap();
+
+        let desktop_path = db_path.clone();
+        let tid = task.id.clone();
+        let desktop_handle = std::thread::spawn(move || {
+            let db_desktop = Database::open_existing(&desktop_path).unwrap();
+            db_desktop
+                .update_task_status(&tid, TaskStatus::Completed)
+                .unwrap()
+        });
+
+        // 确保桌面线程已进入 update_task_status 并阻塞在 BEGIN IMMEDIATE 上
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        db_cli.conn.execute_batch("COMMIT").unwrap();
+
+        let completed = desktop_handle.join().unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert_eq!(
+            completed.started_at.as_deref(),
+            Some(cli_started.as_str()),
+            "桌面端必须在 BEGIN IMMEDIATE 后重读，不得用旧快照清空 CLI 写入的 started_at"
+        );
+        assert!(completed.completed_at.is_some());
+        assert!(
+            completed.time_spent.unwrap_or(0) >= 11,
+            "应基于 CLI 写入的 started_at 计算耗时，实际={:?}",
+            completed.time_spent
+        );
+
+        drop(db_cli);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_existing_refuses_missing_database_file() {
+        let dir = std::env::temp_dir().join(format!("lizl-open-existing-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("nope.db");
+        assert!(Database::open_existing(&missing).is_err());
+        assert!(!missing.exists(), "open_existing 不得新建空库文件");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

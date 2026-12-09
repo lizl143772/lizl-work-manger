@@ -133,12 +133,20 @@ pub struct Database {
 
 impl Database {
     pub fn new<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let mut conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_URI,
-        )?;
+        Self::open_with_options(path, true)
+    }
+
+    /// 仅打开已存在的数据库文件（不含 SQLITE_OPEN_CREATE），防止失效路径静默新建空库。
+    pub fn open_existing<P: AsRef<Path>>(path: P) -> Result<Self> {
+        Self::open_with_options(path, false)
+    }
+
+    pub fn open_with_options<P: AsRef<Path>>(path: P, create: bool) -> Result<Self> {
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI;
+        if create {
+            flags |= OpenFlags::SQLITE_OPEN_CREATE;
+        }
+        let mut conn = Connection::open_with_flags(path, flags)?;
 
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -534,8 +542,10 @@ impl Database {
     }
 
     pub fn update_task_status(&self, id: &str, status: TaskStatus) -> Result<Task> {
+        let tx = crate::storage::agent::ImmediateTx::begin(&self.conn)?;
         let task = self.get_task(id)?;
         self.apply_status_transition_row(&task, status, Utc::now())?;
+        tx.commit()?;
         self.get_task(id)
     }
 
@@ -553,6 +563,7 @@ impl Database {
         id: &str,
         input: crate::models::task::TaskUpdateInput,
     ) -> Result<Task> {
+        let tx = crate::storage::agent::ImmediateTx::begin(&self.conn)?;
         let task = self.get_task(id)?;
 
         // 乐观并发：调用方带了 expected_revision 就必须与当前值一致。
@@ -678,6 +689,7 @@ impl Database {
             "UPDATE tasks SET title = ?1, description = ?2, attachments = ?3, due_date = ?4, completed_at = ?5, started_at = ?6, time_spent = ?7, personal_note = ?8, content_format = ?9, content_hash = ?10, assignee = ?11, progress = ?12, stage = ?13, external_ref = ?14, updated_at = ?15, revision = revision + 1 WHERE id = ?16",
             params![title, description, attachments, due_date, completed_at, started_at, time_spent, personal_note, content_format, content_hash, assignee, progress, stage, external_ref, now, id]
         )?;
+        tx.commit()?;
         self.get_task(id)
     }
 
