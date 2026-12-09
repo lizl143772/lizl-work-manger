@@ -568,6 +568,7 @@ fn get_attachment_returns_zentao_auth_required_and_local_image() {
                 description: Some("正文".into()),
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             },
             None,
         )
@@ -885,6 +886,7 @@ fn list_tasks_never_returns_body_or_attachment_base64() {
                 description: Some("不应出现在列表里的正文".into()),
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             },
             None,
         )

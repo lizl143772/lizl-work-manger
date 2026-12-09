@@ -22,10 +22,10 @@ const CALENDAR_ITEMS_PER_DAY: usize = 10;
 
 /// 任务行的标准列清单。`map_task` 依赖这个顺序，新增字段时**只改这里**，
 /// 并把 `map_task` 的索引对应上，避免散落各处的 SELECT 漏列。
-const TASK_COLUMNS: &str = "id, project_id, parent_id, title, description, status, priority, due_date, completed_at, started_at, deleted_at, attachments, time_spent, sort_order, created_at, updated_at, revision, personal_note, content_format, content_hash, last_synced_desc_hash, remote_desc_conflict";
+const TASK_COLUMNS: &str = "id, project_id, parent_id, title, description, status, priority, due_date, completed_at, started_at, deleted_at, attachments, time_spent, sort_order, created_at, updated_at, revision, personal_note, content_format, content_hash, last_synced_desc_hash, remote_desc_conflict, assignee, source, progress, stage, external_ref";
 
 /// 回收站/列表用：附件是粘贴图片的 base64，可能几百 KB，列表不展示图片就不取它
-const TASK_COLUMNS_WITHOUT_ATTACHMENTS: &str = "id, project_id, parent_id, title, description, status, priority, due_date, completed_at, started_at, deleted_at, NULL AS attachments, time_spent, sort_order, created_at, updated_at, revision, personal_note, content_format, content_hash, last_synced_desc_hash, remote_desc_conflict";
+pub(crate) const TASK_COLUMNS_WITHOUT_ATTACHMENTS: &str = "id, project_id, parent_id, title, description, status, priority, due_date, completed_at, started_at, deleted_at, NULL AS attachments, time_spent, sort_order, created_at, updated_at, revision, personal_note, content_format, content_hash, last_synced_desc_hash, remote_desc_conflict, assignee, source, progress, stage, external_ref";
 
 /// 顶层任务（不含子任务）的过滤条件。
 ///
@@ -319,7 +319,7 @@ impl Database {
         Ok(())
     }
 
-    fn map_task(row: &Row) -> rusqlite::Result<Task> {
+    pub(crate) fn map_task(row: &Row) -> rusqlite::Result<Task> {
         let status_str: String = row.get(5)?;
         Ok(Task {
             id: row.get(0)?,
@@ -346,6 +346,11 @@ impl Database {
             last_synced_desc_hash: row.get(20)?,
             remote_desc_conflict: row.get::<_, i32>(21)? != 0,
             description_markdown: None,
+            assignee: row.get::<_, Option<String>>(22)?.unwrap_or_else(|| "me".to_string()),
+            source: row.get::<_, Option<String>>(23)?.unwrap_or_else(|| "me".to_string()),
+            progress: row.get::<_, Option<i32>>(24)?.unwrap_or(0),
+            stage: row.get(25)?,
+            external_ref: row.get(26)?,
         })
     }
 
@@ -441,13 +446,46 @@ impl Database {
         let content_hash =
             crate::services::content::compute_content_hash(format, input.description.as_deref());
 
+        let assignee = input
+            .assignee
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("me")
+            .to_string();
+        let source = input
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("me")
+            .to_string();
+        crate::storage::agent::validate_source(&source)?;
+        let progress = input.progress.unwrap_or(0);
+        crate::storage::agent::validate_progress(progress)?;
+        let stage = input
+            .stage
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        if let Some(ref st) = stage {
+            crate::storage::agent::validate_stage(st)?;
+        }
+        let external_ref = input
+            .external_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
 
         self.conn.execute(
-            "INSERT INTO tasks (id, project_id, parent_id, title, description, status, priority, content_format, content_hash, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'todo', ?6, ?7, ?8, ?9, ?10)",
-            params![id, project_id, input.parent_id, title, input.description, priority, format, content_hash, now, now],
+            "INSERT INTO tasks (id, project_id, parent_id, title, description, status, priority, content_format, content_hash, assignee, source, progress, stage, external_ref, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'todo', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![id, project_id, input.parent_id, title, input.description, priority, format, content_hash, assignee, source, progress, stage, external_ref, now, now],
         )?;
 
         self.get_task(&id)
@@ -583,10 +621,53 @@ impl Database {
             Some(v) => v,
             None => task.personal_note,
         };
+        let assignee = match input.assignee {
+            Some(v) => {
+                let t = v.trim().to_string();
+                if t.is_empty() {
+                    "me".to_string()
+                } else {
+                    t
+                }
+            }
+            None => task.assignee,
+        };
+        let progress = match input.progress {
+            Some(p) => {
+                crate::storage::agent::validate_progress(p)?;
+                p
+            }
+            None => task.progress,
+        };
+        let stage = match input.stage {
+            Some(Some(s)) => {
+                let t = s.trim().to_string();
+                if t.is_empty() {
+                    None
+                } else {
+                    crate::storage::agent::validate_stage(&t)?;
+                    Some(t)
+                }
+            }
+            Some(None) => None,
+            None => task.stage,
+        };
+        let external_ref = match input.external_ref {
+            Some(Some(r)) => {
+                let t = r.trim().to_string();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t)
+                }
+            }
+            Some(None) => None,
+            None => task.external_ref,
+        };
 
         self.conn.execute(
-            "UPDATE tasks SET title = ?1, description = ?2, attachments = ?3, due_date = ?4, completed_at = ?5, started_at = ?6, time_spent = ?7, personal_note = ?8, content_format = ?9, content_hash = ?10, updated_at = ?11, revision = revision + 1 WHERE id = ?12",
-            params![title, description, attachments, due_date, completed_at, started_at, time_spent, personal_note, content_format, content_hash, now, id]
+            "UPDATE tasks SET title = ?1, description = ?2, attachments = ?3, due_date = ?4, completed_at = ?5, started_at = ?6, time_spent = ?7, personal_note = ?8, content_format = ?9, content_hash = ?10, assignee = ?11, progress = ?12, stage = ?13, external_ref = ?14, updated_at = ?15, revision = revision + 1 WHERE id = ?16",
+            params![title, description, attachments, due_date, completed_at, started_at, time_spent, personal_note, content_format, content_hash, assignee, progress, stage, external_ref, now, id]
         )?;
         self.get_task(id)
     }
@@ -812,7 +893,7 @@ impl Database {
 
     /// 为任务填充派生 Markdown。仅 html/unknown 需要转换；
     /// markdown/plain 前端直接使用 description，避免重复载荷。
-    fn hydrate_content_markdown(&self, tasks: &mut [Task]) {
+    pub(crate) fn hydrate_content_markdown(&self, tasks: &mut [Task]) {
         for task in tasks.iter_mut() {
             let format =
                 crate::services::content::ContentFormat::parse(task.content_format.as_deref());
@@ -1011,6 +1092,30 @@ impl Database {
                     " AND EXISTS (SELECT 1 FROM remote_links rl2 WHERE rl2.local_task_id = tasks.id AND rl2.remote_state = '{}')",
                     st
                 );
+                sql.push_str(&cond);
+                count_sql.push_str(&cond);
+            }
+        }
+        if let Some(assignee) = query.assignee.as_deref() {
+            if !assignee.trim().is_empty() {
+                let a = assignee.trim().replace('\'', "''");
+                let cond = format!(" AND assignee = '{}'", a);
+                sql.push_str(&cond);
+                count_sql.push_str(&cond);
+            }
+        }
+        if let Some(stage) = query.stage.as_deref() {
+            if !stage.trim().is_empty() {
+                let st = stage.trim().replace('\'', "''");
+                let cond = format!(" AND stage = '{}'", st);
+                sql.push_str(&cond);
+                count_sql.push_str(&cond);
+            }
+        }
+        if let Some(source) = query.source.as_deref() {
+            if !source.trim().is_empty() {
+                let src = source.trim().replace('\'', "''");
+                let cond = format!(" AND source = '{}'", src);
                 sql.push_str(&cond);
                 count_sql.push_str(&cond);
             }
@@ -1767,6 +1872,7 @@ mod tests {
                 description: None,
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             })
             .expect("create task");
 
@@ -1817,6 +1923,7 @@ mod tests {
                 description: None,
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             })
             .expect("create task");
 
@@ -1867,6 +1974,7 @@ mod tests {
                 description: None,
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             })
             .expect("create task");
 
@@ -1905,6 +2013,7 @@ mod tests {
                 description: None,
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             })
             .expect("create task");
 
@@ -1951,6 +2060,7 @@ mod tests {
                 description: None,
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             })
             .expect("create task");
 
@@ -1994,6 +2104,7 @@ mod tests {
                 description: None,
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             })
             .expect("create task");
 
@@ -2075,6 +2186,7 @@ mod tests {
                     description: None,
                     priority: None,
                     parent_id: None,
+                ..Default::default()
                 })
                 .expect("create task");
             // 先走状态机置为已完成，再回头把时间改成期望值
@@ -2101,6 +2213,7 @@ mod tests {
             description: None,
             priority: None,
             parent_id: None,
+                ..Default::default()
         })
         .expect("create todo");
 
@@ -2500,8 +2613,8 @@ mod tests {
 
         assert_eq!(
             db.schema_version().expect("schema version"),
-            16,
-            "schema 版本应升到 16（v13 来源 origin，v14 统一内容模型，v15 远端图片缓存，v16 缓存主体绑定）"
+            17,
+            "schema 版本应升到 17（v17 Agent 看板与任务活动）"
         );
 
         let columns: i64 = db
@@ -2599,6 +2712,7 @@ mod tests {
             description: None,
             priority: None,
             parent_id: None,
+                ..Default::default()
         })
         .expect("create task")
     }
@@ -2611,6 +2725,7 @@ mod tests {
             description: None,
             priority: None,
             parent_id: Some(parent.id.clone()),
+                ..Default::default()
         })
         .expect("create subtask")
     }
@@ -2785,6 +2900,7 @@ mod tests {
                 description: None,
                 priority: None,
                 parent_id: Some(sub.id.clone()),
+                ..Default::default()
             })
             .unwrap_err();
         assert!(
@@ -3023,6 +3139,13 @@ mod tests {
              ALTER TABLE tasks DROP COLUMN remote_desc_conflict;
              ALTER TABLE remote_file_cache DROP COLUMN principal_key;
              ALTER TABLE remote_file_cache DROP COLUMN principal_account;
+             DROP INDEX IF EXISTS idx_tasks_assignee;
+             DROP INDEX IF EXISTS idx_tasks_stage;
+             ALTER TABLE tasks DROP COLUMN assignee;
+             ALTER TABLE tasks DROP COLUMN source;
+             ALTER TABLE tasks DROP COLUMN progress;
+             ALTER TABLE tasks DROP COLUMN stage;
+             ALTER TABLE tasks DROP COLUMN external_ref;
              DELETE FROM schema_migrations WHERE version >= 14;",
         )
         .unwrap();
@@ -3084,6 +3207,7 @@ mod tests {
                 description: Some("本地正文".into()),
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             })
             .expect("local task");
         (equal_id, edited_id, local.id)
@@ -3132,7 +3256,7 @@ mod tests {
 
         // 真实重跑 v14 迁移 + Rust 回填。
         let db = Database::new(&path).expect("reopen v13 -> v14");
-        assert_eq!(db.schema_version().unwrap(), 16);
+        assert_eq!(db.schema_version().unwrap(), 17);
         assert_legacy_content_backfill(&db, &equal, &edited, &local);
 
         drop(db);
@@ -3149,8 +3273,8 @@ mod tests {
         let db = Database::new(&path).expect("reopen v12 -> v14");
         assert_eq!(
             db.schema_version().unwrap(),
-            16,
-            "v13/v14/v15/v16 应一次补齐"
+            17,
+            "v13/v14/v15/v16/v17 应一次补齐"
         );
         assert_legacy_content_backfill(&db, &equal, &edited, &local);
 
@@ -3184,12 +3308,19 @@ mod tests {
         .unwrap();
         drop(db);
 
-        // 模拟 v15：删掉 v16 两列与迁移记录，但保留缓存行。
+        // 模拟 v15：删掉 v16/v17 列与迁移记录，但保留缓存行。
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
             "ALTER TABLE remote_file_cache DROP COLUMN principal_key;
              ALTER TABLE remote_file_cache DROP COLUMN principal_account;
-             DELETE FROM schema_migrations WHERE version = 16;",
+             DROP INDEX IF EXISTS idx_tasks_assignee;
+             DROP INDEX IF EXISTS idx_tasks_stage;
+             ALTER TABLE tasks DROP COLUMN assignee;
+             ALTER TABLE tasks DROP COLUMN source;
+             ALTER TABLE tasks DROP COLUMN progress;
+             ALTER TABLE tasks DROP COLUMN stage;
+             ALTER TABLE tasks DROP COLUMN external_ref;
+             DELETE FROM schema_migrations WHERE version >= 16;",
         )
         .unwrap();
         let _: (i64, i64, i64) = conn
@@ -3200,7 +3331,7 @@ mod tests {
         drop(conn);
 
         let db = Database::new(&path).expect("reopen v15 -> v16");
-        assert_eq!(db.schema_version().unwrap(), 16);
+        assert_eq!(db.schema_version().unwrap(), 17);
         let record = db
             .get_remote_file_cache(&site.id, "91")
             .unwrap()
@@ -3305,6 +3436,7 @@ mod tests {
                 description: Some("# 标题".into()),
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             })
             .expect("create");
         assert_eq!(task.content_format.as_deref(), Some("markdown"));

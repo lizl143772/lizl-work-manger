@@ -1036,6 +1036,94 @@ impl WorkManagerService {
         self.with_db(|db| db.get_daily_activity(from, to))
     }
 
+    // ---------- Agent 看板与活动时间线 ----------
+
+    pub fn data_version(&self) -> ServiceResult<i64> {
+        self.with_db(|db| db.data_version())
+    }
+
+    pub fn list_agents(&self) -> ServiceResult<Vec<crate::models::agent::AgentInfo>> {
+        self.with_db(|db| db.list_agents())
+    }
+
+    pub fn get_agent(&self, name: &str) -> ServiceResult<crate::models::agent::AgentInfo> {
+        self.with_db(|db| db.get_agent(name))
+    }
+
+    pub fn list_task_activities(
+        &self,
+        task_id: &str,
+        limit: Option<u32>,
+    ) -> ServiceResult<Vec<crate::models::agent::TaskActivity>> {
+        self.with_db(|db| db.list_task_activities(task_id, limit))
+    }
+
+    pub fn list_agent_activities(
+        &self,
+        agent: &str,
+        limit: Option<u32>,
+    ) -> ServiceResult<Vec<crate::models::agent::TaskActivity>> {
+        self.with_db(|db| db.list_agent_activities(agent, limit))
+    }
+
+    pub fn list_my_todo_tasks(&self) -> ServiceResult<Vec<Task>> {
+        self.with_db(|db| db.list_my_todo_tasks())
+    }
+
+    pub fn upsert_agent_heartbeat(
+        &self,
+        input: crate::models::agent::HeartbeatInput,
+    ) -> ServiceResult<crate::models::agent::AgentInfo> {
+        let info = self.with_db(|db| db.upsert_agent_heartbeat(input))?;
+        self.notify_changed("agent-heartbeat");
+        Ok(info)
+    }
+
+    pub fn claim_task(
+        &self,
+        input: crate::models::agent::ClaimTaskInput,
+    ) -> ServiceResult<Task> {
+        let task = self.with_db(|db| db.claim_task(input))?;
+        self.notify_changed("task-claim");
+        Ok(task)
+    }
+
+    pub fn update_progress(
+        &self,
+        input: crate::models::agent::UpdateProgressInput,
+    ) -> ServiceResult<Task> {
+        let task = self.with_db(|db| db.update_progress(input))?;
+        self.notify_changed("task-progress");
+        Ok(task)
+    }
+
+    pub fn log_activity(
+        &self,
+        input: crate::models::agent::LogActivityInput,
+    ) -> ServiceResult<crate::models::agent::TaskActivity> {
+        let activity = self.with_db(|db| db.log_activity(input))?;
+        self.notify_changed("task-activity");
+        Ok(activity)
+    }
+
+    pub fn request_owner(
+        &self,
+        input: crate::models::agent::RequestOwnerInput,
+    ) -> ServiceResult<Task> {
+        let task = self.with_db(|db| db.request_owner(input))?;
+        self.notify_changed("task-request-owner");
+        Ok(task)
+    }
+
+    pub fn complete_task_by_agent(
+        &self,
+        input: crate::models::agent::CompleteTaskInput,
+    ) -> ServiceResult<Task> {
+        let task = self.with_db(|db| db.complete_task(input))?;
+        self.notify_changed("task-complete");
+        Ok(task)
+    }
+
     // ---------- 任务写接口（页面与 MCP 共用） ----------
 
     /// 创建本地任务。MCP 可传 idempotency_key：同 key + 同 payload 返回原任务，
@@ -1785,6 +1873,7 @@ mod r3_toctou_tests {
                     description: None,
                     priority: None,
                     parent_id: None,
+                    ..Default::default()
                 },
                 None,
                 Some(&space_for_create),

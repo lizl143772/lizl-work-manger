@@ -1,13 +1,19 @@
+pub mod db_path;
 pub mod error;
 pub mod integrations;
 pub mod models;
 pub mod services;
 pub mod storage;
 
+pub use db_path::{default_release_db_path, load_configured_db_path, resolve_app_db_path};
 pub use error::{Result, TodoError};
 pub use integrations::{
     AdapterError, FetchedRemoteFile, RemoteFileMetadata, RemoteFilePrincipal, RemoteFileProbe,
     ZenTaoAdapter,
+};
+pub use models::agent::{
+    AgentInfo, ClaimTaskInput, CompleteTaskInput, HeartbeatInput, LogActivityInput,
+    RequestOwnerInput, TaskActivity, UpdateProgressInput,
 };
 pub use models::integration::{
     AppInfo, BindRemoteTaskInput, BindRemoteTaskResult, CliProbe, CreateRemoteTaskPayload,

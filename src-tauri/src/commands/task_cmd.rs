@@ -4,7 +4,9 @@ use tauri::State;
 
 use crate::commands::CommandResult;
 use crate::AppState;
-use todo_core::{CreateTaskInput, DailyActivity, Task, TaskQuery, TaskStatus};
+use todo_core::{
+    AgentInfo, CreateTaskInput, DailyActivity, Task, TaskActivity, TaskQuery, TaskStatus,
+};
 
 #[tauri::command]
 pub fn list_tasks(state: State<AppState>, query: TaskQuery) -> CommandResult<todo_core::TaskPage> {
@@ -164,4 +166,34 @@ pub fn purge_expired_deleted_tasks(
 #[tauri::command]
 pub fn get_task_stats(state: State<AppState>) -> CommandResult<todo_core::TaskStats> {
     Ok(state.service.get_task_stats()?)
+}
+
+// ---------- Agent 看板与我的待办 ----------
+
+#[tauri::command]
+pub fn list_agents(state: State<AppState>) -> CommandResult<Vec<AgentInfo>> {
+    Ok(state.service.list_agents()?)
+}
+
+#[tauri::command]
+pub fn list_task_activities(
+    state: State<AppState>,
+    task_id: String,
+    limit: Option<u32>,
+) -> CommandResult<Vec<TaskActivity>> {
+    Ok(state.service.list_task_activities(&task_id, limit)?)
+}
+
+#[tauri::command]
+pub fn list_agent_activities(
+    state: State<AppState>,
+    agent: String,
+    limit: Option<u32>,
+) -> CommandResult<Vec<TaskActivity>> {
+    Ok(state.service.list_agent_activities(&agent, limit)?)
+}
+
+#[tauri::command]
+pub fn list_my_todo_tasks(state: State<AppState>) -> CommandResult<Vec<Task>> {
+    Ok(state.service.list_my_todo_tasks()?)
 }

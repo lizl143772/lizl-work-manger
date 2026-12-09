@@ -351,6 +351,7 @@ fn duplicate_publish_and_unknown_do_not_resend() {
                 description: Some("本地草稿".into()),
                 priority: Some(2),
                 parent_id: None,
+                ..Default::default()
             },
             None,
         )
@@ -407,6 +408,7 @@ fn duplicate_publish_and_unknown_do_not_resend() {
                 description: None,
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             },
             None,
         )
@@ -479,6 +481,7 @@ fn duplicate_publish_and_unknown_do_not_resend() {
                 description: None,
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             },
             None,
         )
@@ -877,6 +880,7 @@ fn unknown_operation_can_be_resolved_then_republished_with_audit_chain() {
                 description: None,
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             },
             None,
         )
@@ -1102,6 +1106,7 @@ fn write_binding_generation_survives_switching_back_to_same_space() {
                 description: None,
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             },
             None,
             Some(&space),
@@ -1162,6 +1167,7 @@ fn concurrent_publish_with_same_key_creates_one_operation() {
                 description: None,
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             },
             None,
         )
@@ -1219,6 +1225,7 @@ fn concurrent_resolve_and_bind_leave_consistent_operation_and_link() {
                 description: None,
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             },
             None,
         )
@@ -1404,6 +1411,7 @@ fn clone_rejection_is_read_only_before_migration_and_recovery() {
                     description: None,
                     priority: None,
                     parent_id: None,
+                ..Default::default()
                 },
                 None,
             )
@@ -1459,6 +1467,15 @@ fn clone_rejection_is_read_only_before_migration_and_recovery() {
             ALTER TABLE tasks DROP COLUMN content_hash;
             ALTER TABLE tasks DROP COLUMN last_synced_desc_hash;
             ALTER TABLE tasks DROP COLUMN remote_desc_conflict;
+            DROP INDEX IF EXISTS idx_tasks_assignee;
+            DROP INDEX IF EXISTS idx_tasks_stage;
+            ALTER TABLE tasks DROP COLUMN assignee;
+            ALTER TABLE tasks DROP COLUMN source;
+            ALTER TABLE tasks DROP COLUMN progress;
+            ALTER TABLE tasks DROP COLUMN stage;
+            ALTER TABLE tasks DROP COLUMN external_ref;
+            DROP TABLE IF EXISTS agents;
+            DROP TABLE IF EXISTS task_activity;
             DROP TABLE IF EXISTS remote_file_cache;
             DELETE FROM schema_migrations WHERE version >= 11;
             ",
@@ -1613,6 +1630,7 @@ fn clone_identity_reset_migrates_space_refs_and_keeps_unknown_blocking() {
                     description: None,
                     priority: None,
                     parent_id: None,
+                ..Default::default()
                 },
                 None,
             )
@@ -1648,6 +1666,7 @@ fn clone_identity_reset_migrates_space_refs_and_keeps_unknown_blocking() {
                     description: None,
                     priority: None,
                     parent_id: None,
+                ..Default::default()
                 },
                 Some("local-idem-key".into()),
             )
@@ -1744,6 +1763,7 @@ fn clone_identity_reset_migrates_space_refs_and_keeps_unknown_blocking() {
                 description: None,
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             },
             Some("local-idem-key".into()),
         )
@@ -1852,6 +1872,7 @@ fn cancelled_terminal_states_are_excluded_from_completion_aggregates() {
                 description: None,
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             },
             None,
         )
@@ -2170,6 +2191,7 @@ fn source_origin_reflects_import_publish_and_bind() {
                 description: None,
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             },
             None,
         )
@@ -2223,6 +2245,7 @@ fn source_origin_reflects_import_publish_and_bind() {
                 description: None,
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             },
             None,
         )
@@ -2783,6 +2806,7 @@ fn controlled_image_fetch_enforces_task_visibility_and_site_isolation() {
                 description: Some("纯本地".into()),
                 priority: None,
                 parent_id: None,
+                ..Default::default()
             },
             None,
         )

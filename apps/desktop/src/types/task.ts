@@ -33,6 +33,16 @@ export interface Task {
   remote_desc_conflict?: boolean;
   /** 后端派生的干净 Markdown（仅 html/unknown 且与原文不同时填充） */
   description_markdown?: string | null;
+  /** 负责人："me" 或 Bot 名 */
+  assignee?: string;
+  /** 来源：me / zentao / agent */
+  source?: string;
+  /** 进度：0-100 */
+  progress?: number;
+  /** 阶段：planning / developing / testing / reviewing / waiting_owner / done */
+  stage?: string | null;
+  /** 外部引用（Orca item 号、PR 链接等） */
+  external_ref?: string | null;
 }
 
 /** 统一内容视图（与 MCP wm_get_task 同源） */
@@ -101,6 +111,10 @@ export interface TaskUpdateInput {
   content_format?: 'markdown' | 'plain';
   /** 乐观并发：传入时必须与当前 revision 一致 */
   expected_revision?: number;
+  assignee?: string;
+  progress?: number;
+  stage?: string | null;
+  external_ref?: string | null;
 }
 
 export interface Project {
@@ -156,6 +170,46 @@ export interface TaskQuery {
   sort_desc?: boolean;
   page?: number;
   page_size?: number;
+  assignee?: string;
+  stage?: string;
+  source?: string;
+}
+
+export interface AgentInfo {
+  name: string;
+  role: string;
+  status: 'idle' | 'working' | 'blocked' | string;
+  current_task_id: string | null;
+  current_task_title: string | null;
+  current_task_stage: string | null;
+  current_task_progress: number | null;
+  last_heartbeat_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskActivity {
+  id: string;
+  task_id: string;
+  actor: string;
+  kind: 'claim' | 'stage' | 'progress' | 'log' | 'request_owner' | 'complete' | string;
+  message: string | null;
+  progress: number | null;
+  created_at: string;
+}
+
+export const STAGE_LABELS: Record<string, string> = {
+  planning: '规划',
+  developing: '开发',
+  testing: '测试',
+  reviewing: '验收',
+  waiting_owner: '等你确认',
+  done: '已完成',
+};
+
+export function stageLabel(stage: string | null | undefined): string {
+  if (!stage) return '';
+  return STAGE_LABELS[stage] ?? stage;
 }
 
 /** 「已完成」列表可选的排序字段 */

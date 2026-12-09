@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { Task, Project, TaskPage, TaskCountsSummary, CreateTaskInput, TaskQuery, CreateProjectInput, UpdateProjectInput, TaskStatus, TaskUpdateInput, DailyActivity, TaskStats, AppInfo, TaskContentView, TaskAttachmentImage } from '../types/task';
+import type { Task, Project, TaskPage, TaskCountsSummary, CreateTaskInput, TaskQuery, CreateProjectInput, UpdateProjectInput, TaskStatus, TaskUpdateInput, DailyActivity, TaskStats, AppInfo, TaskContentView, TaskAttachmentImage, AgentInfo, TaskActivity } from '../types/task';
 import type { PasswordEntry, PasswordPage, PasswordCategory, CreatePasswordInput, UpdatePasswordInput, PasswordQuery } from '../types/password';
 import type {
   BindRemoteTaskInput, BindRemoteTaskResult, CliProbe, ExecutionInfo, IntegrationConfig,
@@ -112,4 +112,12 @@ export const api = {
     invoke<McpStatus>('set_mcp_config', { enabled, permissions, timeoutSecs }),
   /** 用系统浏览器打开 http/https 链接（禅道任务页） */
   openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),
+
+  // Agent 看板与我的待办
+  listAgents: () => invoke<AgentInfo[]>('list_agents'),
+  listTaskActivities: (taskId: string, limit?: number) =>
+    invoke<TaskActivity[]>('list_task_activities', { taskId, limit }),
+  listAgentActivities: (agent: string, limit?: number) =>
+    invoke<TaskActivity[]>('list_agent_activities', { agent, limit }),
+  listMyTodoTasks: () => invoke<Task[]>('list_my_todo_tasks'),
 };

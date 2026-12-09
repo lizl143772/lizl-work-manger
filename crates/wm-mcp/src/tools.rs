@@ -5,6 +5,10 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use todo_core::models::agent::{
+    ClaimTaskInput, CompleteTaskInput, HeartbeatInput, LogActivityInput, RequestOwnerInput,
+    UpdateProgressInput,
+};
 use todo_core::models::integration::{
     BindRemoteTaskInput, PreparePublishInput, PublishFields, PublishInput, SyncInput,
 };
@@ -57,11 +61,15 @@ pub fn tool_definitions(permissions: &todo_core::McpPermissions) -> Value {
         read_tool(
             "wm_list_tasks",
             "列出任务",
-            "分页列出本地任务摘要（默认不含正文、派生正文与附件，绝不内联 base64，避免膨胀上下文）。需要正文时再用 wm_get_task。可按项目、状态、关键字、时间、站点与远端状态筛选。每条任务的 remote 字段是结构化来源（provider/origin/remote_id/web_url/availability/last_synced_at），判断禅道来源请读 remote.origin（imported=同步导入/published=本地发布/bound=手动绑定/unknown=历史关联）与 remote.provider，不要从标题或正文猜测。",
+            "分页列出本地任务摘要（默认不含正文、派生正文与附件，绝不内联 base64，避免膨胀上下文）。需要正文时再用 wm_get_task。可按项目、状态、负责人(assignee)、阶段(stage)、来源(source)、关键字、时间、站点与远端状态筛选。",
             json!({"type":"object","properties":{
                 "data_space_id":{"type":"string"},
                 "project_id":{"type":"string"},
+                "status":{"type":"string","enum":["todo","in_progress","completed"]},
                 "statuses":{"type":"array","items":{"type":"string","enum":["todo","in_progress","completed"]}},
+                "assignee":{"type":"string"},
+                "stage":{"type":"string","enum":["planning","developing","testing","reviewing","waiting_owner","done"]},
+                "source":{"type":"string","enum":["me","zentao","agent"]},
                 "keyword":{"type":"string"},
                 "created_from":{"type":"string"},
                 "created_to":{"type":"string"},
@@ -72,6 +80,14 @@ pub fn tool_definitions(permissions: &todo_core::McpPermissions) -> Value {
                 "include_deleted":{"type":"boolean"},
                 "cursor":{"type":"string"},
                 "limit":{"type":"integer","minimum":1,"maximum":200}
+            }}),
+        ),
+        read_tool(
+            "wm_list_agents",
+            "列出 Agent 看板状态",
+            "列出所有已注册 AI Bot 的角色、状态(idle/working/blocked)、当前任务与最后心跳时间。",
+            json!({"type":"object","properties":{
+                "data_space_id":{"type":"string"}
             }}),
         ),
         read_tool(
@@ -157,19 +173,108 @@ pub fn tool_definitions(permissions: &todo_core::McpPermissions) -> Value {
         tools.push(write_tool(
             "wm_create_task",
             "创建本地任务",
-            "创建本地草稿（离线可用）。必须携带 data_space_id + expected_generation。description_format 只接受 markdown（默认）或 plain，明确拒绝 html；也可用别名 description_markdown，但与 description 同时传入会报冲突。idempotency_key 相同的重复调用返回同一任务；不同内容返回 IDEMPOTENCY_CONFLICT。",
+            "创建本地任务。HTTP 模式下必须携带 data_space_id + expected_generation；stdio 直连模式可省略。可指定 agent（记录到 task_activity）、assignee、source、stage、progress、external_ref。",
             json!({"type":"object","properties":{
                 "data_space_id":{"type":"string"},
                 "expected_generation":{"type":"integer","minimum":1},
                 "title":{"type":"string"},
+                "agent":{"type":"string"},
                 "project_id":{"type":"string"},
                 "description":{"type":"string"},
                 "description_format":{"type":"string","enum":["markdown","plain"],"description":"正文格式，默认 markdown；不接受 html"},
                 "description_markdown":{"type":"string","description":"description 的兼容别名；不得与 description 同时传入"},
                 "priority":{"type":"integer","minimum":0,"maximum":3},
                 "parent_id":{"type":"string"},
+                "assignee":{"type":"string"},
+                "source":{"type":"string","enum":["me","zentao","agent"]},
+                "stage":{"type":"string","enum":["planning","developing","testing","reviewing","waiting_owner","done"]},
+                "progress":{"type":"integer","minimum":0,"maximum":100},
+                "external_ref":{"type":"string"},
                 "idempotency_key":{"type":"string"}
-            },"required":["data_space_id","expected_generation","title"]}),
+            },"required":["title"]}),
+            false,
+        ));
+        tools.push(write_tool(
+            "wm_claim_task",
+            "认领任务",
+            "Bot 认领任务：设置 assignee=agent、stage=planning（或指定阶段），自动将 todo 转为 in_progress 并记录 task_activity 与 agents 状态。",
+            json!({"type":"object","properties":{
+                "data_space_id":{"type":"string"},
+                "expected_generation":{"type":"integer","minimum":1},
+                "task_id":{"type":"string"},
+                "agent":{"type":"string"},
+                "stage":{"type":"string","enum":["planning","developing","testing","reviewing","waiting_owner","done"]},
+                "message":{"type":"string"}
+            },"required":["task_id","agent"]}),
+            false,
+        ));
+        tools.push(write_tool(
+            "wm_update_progress",
+            "更新任务进度与阶段",
+            "Bot 更新任务进度(0-100)与阶段(stage)，并写入 task_activity 与更新心跳。",
+            json!({"type":"object","properties":{
+                "data_space_id":{"type":"string"},
+                "expected_generation":{"type":"integer","minimum":1},
+                "task_id":{"type":"string"},
+                "agent":{"type":"string"},
+                "progress":{"type":"integer","minimum":0,"maximum":100},
+                "stage":{"type":"string","enum":["planning","developing","testing","reviewing","waiting_owner","done"]},
+                "message":{"type":"string"}
+            },"required":["task_id","agent"]}),
+            false,
+        ));
+        tools.push(write_tool(
+            "wm_log_activity",
+            "记录任务活动日志",
+            "Bot 为任务写入一条活动日志（task_activity）。",
+            json!({"type":"object","properties":{
+                "data_space_id":{"type":"string"},
+                "expected_generation":{"type":"integer","minimum":1},
+                "task_id":{"type":"string"},
+                "agent":{"type":"string"},
+                "message":{"type":"string"},
+                "kind":{"type":"string","enum":["claim","stage","progress","log","request_owner","complete"]}
+            },"required":["task_id","agent","message"]}),
+            false,
+        ));
+        tools.push(write_tool(
+            "wm_request_owner",
+            "请求主人确认",
+            "将任务转为 stage=waiting_owner、assignee=me，置顶到「我的待办」，并写明需要主人做什么。",
+            json!({"type":"object","properties":{
+                "data_space_id":{"type":"string"},
+                "expected_generation":{"type":"integer","minimum":1},
+                "task_id":{"type":"string"},
+                "agent":{"type":"string"},
+                "message":{"type":"string"}
+            },"required":["task_id","agent","message"]}),
+            false,
+        ));
+        tools.push(write_tool(
+            "wm_complete_task",
+            "完成任务",
+            "Bot 标记任务完成：走统一状态流转(completed)，设置 progress=100、stage=done，释放 Agent 当前任务并写入 task_activity。",
+            json!({"type":"object","properties":{
+                "data_space_id":{"type":"string"},
+                "expected_generation":{"type":"integer","minimum":1},
+                "task_id":{"type":"string"},
+                "agent":{"type":"string"},
+                "message":{"type":"string"}
+            },"required":["task_id","agent"]}),
+            false,
+        ));
+        tools.push(write_tool(
+            "wm_heartbeat",
+            "上报 Agent 心跳",
+            "更新 agents 表中 Bot 的角色、状态(idle/working/blocked)、当前任务与最后心跳时间。",
+            json!({"type":"object","properties":{
+                "data_space_id":{"type":"string"},
+                "expected_generation":{"type":"integer","minimum":1},
+                "agent":{"type":"string"},
+                "role":{"type":"string"},
+                "status":{"type":"string","enum":["idle","working","blocked"]},
+                "current_task_id":{"type":"string"}
+            },"required":["agent"]}),
             false,
         ));
         tools.push(write_tool(
@@ -310,9 +415,12 @@ pub struct ToolCall {
 pub fn call_tool(handler: &McpHandler, call: ToolCall) -> Result<Value, RpcError> {
     let service = handler.service();
     let args = call.arguments.clone();
-    let permissions = service.mcp_config().permissions;
-    let data_space_id = get_str(&args, "data_space_id");
-    let expected_generation = get_u64(&args, "expected_generation");
+    let mut permissions = service.mcp_config().permissions;
+    if handler.is_direct() {
+        permissions.tasks_write_local = true;
+    }
+    let mut data_space_id = get_str(&args, "data_space_id");
+    let mut expected_generation = get_u64(&args, "expected_generation");
 
     // 读请求可省略绑定；若提供则必须与当前空间/generation 一致。
     if let Err(err) =
@@ -322,7 +430,8 @@ pub fn call_tool(handler: &McpHandler, call: ToolCall) -> Result<Value, RpcError
     }
 
     let (is_write, allowed, permission_name) = match call.name.as_str() {
-        "wm_create_task" | "wm_update_task" => (
+        "wm_create_task" | "wm_update_task" | "wm_claim_task" | "wm_update_progress"
+        | "wm_log_activity" | "wm_request_owner" | "wm_complete_task" | "wm_heartbeat" => (
             true,
             permissions.tasks_write_local,
             "tasks:write_local（本地任务写）",
@@ -349,8 +458,18 @@ pub fn call_tool(handler: &McpHandler, call: ToolCall) -> Result<Value, RpcError
             )),
         ));
     }
-    // 所有写工具都必须携带 data_space_id + expected_generation；缺省拒绝。
+    // HTTP 模式下所有写工具必须显式携带 data_space_id + expected_generation；
+    // stdio 直连模式下若未传则自动补全当前空间身份（若传了仍校验）。
     if is_write {
+        if handler.is_direct() && (data_space_id.is_none() || expected_generation.is_none()) {
+            let (cur_space, cur_gen) = service.space_identity();
+            if data_space_id.is_none() {
+                data_space_id = Some(cur_space);
+            }
+            if expected_generation.is_none() {
+                expected_generation = Some(cur_gen);
+            }
+        }
         if let Err(err) =
             service.require_write_binding(data_space_id.as_deref(), expected_generation)
         {
@@ -373,6 +492,7 @@ pub fn call_tool(handler: &McpHandler, call: ToolCall) -> Result<Value, RpcError
         }),
         "wm_list_projects" => list_projects(handler, &args),
         "wm_list_tasks" => list_tasks(handler, &args),
+        "wm_list_agents" => list_agents(handler),
         "wm_get_task" => get_task(handler, &args),
         "wm_get_attachment" => get_attachment(handler, &args),
         "wm_list_subtasks" => list_subtasks(handler, &args),
@@ -385,6 +505,12 @@ pub fn call_tool(handler: &McpHandler, call: ToolCall) -> Result<Value, RpcError
             data_space_id.as_deref(),
             expected_generation,
         ),
+        "wm_claim_task" => claim_task(handler, &args),
+        "wm_update_progress" => update_progress(handler, &args),
+        "wm_log_activity" => log_activity(handler, &args),
+        "wm_request_owner" => request_owner(handler, &args),
+        "wm_complete_task" => complete_task(handler, &args),
+        "wm_heartbeat" => heartbeat(handler, &args),
         "wm_update_task" => update_task(
             handler,
             &args,
@@ -491,8 +617,8 @@ fn list_projects(handler: &McpHandler, args: &Value) -> Result<Value, ServiceErr
 fn list_tasks(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
     let service = handler.service();
     let limit = get_u32(args, "limit").unwrap_or(50).clamp(1, 200);
-    let statuses = match args.get("statuses") {
-        Some(Value::Array(arr)) => {
+    let statuses = match (args.get("statuses"), get_str(args, "status")) {
+        (Some(Value::Array(arr)), _) => {
             let mut out = Vec::new();
             for v in arr {
                 if let Some(s) = v.as_str() {
@@ -504,12 +630,19 @@ fn list_tasks(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError>
             }
             Some(out)
         }
+        (_, Some(s)) => Some(vec![s
+            .parse::<TaskStatus>()
+            .map_err(|_| ServiceError::validation(format!("非法状态：{s}")))?]),
         _ => None,
     };
     let filter = json!({
         "tool":"wm_list_tasks",
         "project_id": args.get("project_id"),
+        "status": args.get("status"),
         "statuses": args.get("statuses"),
+        "assignee": args.get("assignee"),
+        "stage": args.get("stage"),
+        "source": args.get("source"),
         "keyword": args.get("keyword"),
         "created_from": args.get("created_from"),
         "created_to": args.get("created_to"),
@@ -539,6 +672,9 @@ fn list_tasks(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError>
         include_deleted: get_bool(args, "include_deleted"),
         site_id: get_str(args, "site_id"),
         remote_state: get_str(args, "remote_state"),
+        assignee: get_str(args, "assignee"),
+        stage: get_str(args, "stage"),
+        source: get_str(args, "source"),
     };
     let result = service.list_tasks(query)?;
     // MCP 列表默认不返回正文、派生正文与附件（base64）。
@@ -698,12 +834,15 @@ fn get_task(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
         }
     );
 
+    let activities = service.list_task_activities(&task_id, Some(50)).unwrap_or_default();
+
     Ok(tool_ok(
         json!({
             "task": task,
             "revision": revision,
             "content": content,
             "attachments": view.attachments,
+            "activities": activities,
             "description_meta": description_meta,
             "raw": raw,
         }),
@@ -1025,14 +1164,22 @@ fn create_task(
 ) -> Result<Value, ServiceError> {
     let service = handler.service();
     let title = get_str(args, "title").ok_or_else(|| ServiceError::validation("缺少 title"))?;
+    let agent = get_str(args, "agent");
     let description = take_task_description(args)?;
     let format = description_format_of(args)?;
+    let source = get_str(args, "source").or_else(|| agent.as_ref().map(|_| "agent".to_string()));
+    let assignee = get_str(args, "assignee").or_else(|| agent.clone());
     let input = CreateTaskInput {
         title,
         project_id: get_str(args, "project_id"),
         description,
         priority: get_u32(args, "priority").map(|v| v.min(3) as u8),
         parent_id: get_str(args, "parent_id"),
+        assignee,
+        source,
+        progress: get_u32(args, "progress").map(|v| v as i32),
+        stage: get_str(args, "stage"),
+        external_ref: get_str(args, "external_ref"),
     };
     let task = service.create_task_with_content_format(
         input,
@@ -1041,12 +1188,145 @@ fn create_task(
         expected_generation,
         Some(format),
     )?;
+    if let Some(ref actor) = agent {
+        let _ = service.log_activity(LogActivityInput {
+            task_id: task.id.clone(),
+            agent: actor.clone(),
+            message: format!("创建任务「{}」", task.title),
+            kind: Some("log".into()),
+        });
+    }
     let revision = task.revision;
     let text = format!(
         "已在本地创建任务「{}」（{}），正文格式 {}。",
         task.title, task.id, format
     );
     Ok(tool_ok(json!({"task": task, "revision": revision}), &text))
+}
+
+fn list_agents(handler: &McpHandler) -> Result<Value, ServiceError> {
+    let agents = handler.service().list_agents()?;
+    let total = agents.len();
+    Ok(tool_ok(
+        json!({"items": agents, "total": total}),
+        &format!("共 {} 个已注册 Agent。", total),
+    ))
+}
+
+fn claim_task(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
+    let task_id =
+        get_str(args, "task_id").ok_or_else(|| ServiceError::validation("缺少 task_id"))?;
+    let agent = get_str(args, "agent").ok_or_else(|| ServiceError::validation("缺少 agent"))?;
+    let task = handler.service().claim_task(ClaimTaskInput {
+        task_id,
+        agent: agent.clone(),
+        stage: get_str(args, "stage"),
+        message: get_str(args, "message"),
+    })?;
+    let revision = task.revision;
+    Ok(tool_ok(
+        json!({"task": task, "revision": revision}),
+        &format!("{} 已认领任务「{}」。", agent, task.title),
+    ))
+}
+
+fn update_progress(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
+    let task_id =
+        get_str(args, "task_id").ok_or_else(|| ServiceError::validation("缺少 task_id"))?;
+    let agent = get_str(args, "agent").ok_or_else(|| ServiceError::validation("缺少 agent"))?;
+    let progress = args
+        .get("progress")
+        .and_then(|v| v.as_i64())
+        .map(|v| v as i32);
+    let task = handler.service().update_progress(UpdateProgressInput {
+        task_id,
+        agent: agent.clone(),
+        progress,
+        stage: get_str(args, "stage"),
+        message: get_str(args, "message"),
+    })?;
+    let revision = task.revision;
+    Ok(tool_ok(
+        json!({"task": task, "revision": revision}),
+        &format!(
+            "{} 更新任务「{}」进度为 {}%（stage={}）。",
+            agent,
+            task.title,
+            task.progress,
+            task.stage.as_deref().unwrap_or("-")
+        ),
+    ))
+}
+
+fn log_activity(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
+    let task_id =
+        get_str(args, "task_id").ok_or_else(|| ServiceError::validation("缺少 task_id"))?;
+    let agent = get_str(args, "agent").ok_or_else(|| ServiceError::validation("缺少 agent"))?;
+    let message =
+        get_str(args, "message").ok_or_else(|| ServiceError::validation("缺少 message"))?;
+    let activity = handler.service().log_activity(LogActivityInput {
+        task_id,
+        agent: agent.clone(),
+        message,
+        kind: get_str(args, "kind"),
+    })?;
+    Ok(tool_ok(
+        json!({"activity": activity}),
+        &format!("{} 已记录活动日志。", agent),
+    ))
+}
+
+fn request_owner(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
+    let task_id =
+        get_str(args, "task_id").ok_or_else(|| ServiceError::validation("缺少 task_id"))?;
+    let agent = get_str(args, "agent").ok_or_else(|| ServiceError::validation("缺少 agent"))?;
+    let message =
+        get_str(args, "message").ok_or_else(|| ServiceError::validation("缺少 message"))?;
+    let task = handler.service().request_owner(RequestOwnerInput {
+        task_id,
+        agent: agent.clone(),
+        message: message.clone(),
+    })?;
+    let revision = task.revision;
+    Ok(tool_ok(
+        json!({"task": task, "revision": revision}),
+        &format!(
+            "{} 已将任务「{}」转交主人确认：{}",
+            agent, task.title, message
+        ),
+    ))
+}
+
+fn complete_task(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
+    let task_id =
+        get_str(args, "task_id").ok_or_else(|| ServiceError::validation("缺少 task_id"))?;
+    let agent = get_str(args, "agent").ok_or_else(|| ServiceError::validation("缺少 agent"))?;
+    let task = handler
+        .service()
+        .complete_task_by_agent(CompleteTaskInput {
+            task_id,
+            agent: agent.clone(),
+            message: get_str(args, "message"),
+        })?;
+    let revision = task.revision;
+    Ok(tool_ok(
+        json!({"task": task, "revision": revision}),
+        &format!("{} 已完成任务「{}」。", agent, task.title),
+    ))
+}
+
+fn heartbeat(handler: &McpHandler, args: &Value) -> Result<Value, ServiceError> {
+    let agent = get_str(args, "agent").ok_or_else(|| ServiceError::validation("缺少 agent"))?;
+    let info = handler.service().upsert_agent_heartbeat(HeartbeatInput {
+        agent: agent.clone(),
+        role: get_str(args, "role"),
+        status: get_str(args, "status"),
+        current_task_id: get_str(args, "current_task_id"),
+    })?;
+    Ok(tool_ok(
+        json!({"agent": info}),
+        &format!("已更新 {} 心跳（status={}）。", info.name, info.status),
+    ))
 }
 
 fn update_task(

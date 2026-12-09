@@ -3,6 +3,7 @@ members = [
     "crates/todo-core",
     "crates/wm-mcp",
     "crates/work-manager-mcp",
+    "crates/wm-cli",
     "src-tauri"
 ]
 resolver = "2"
