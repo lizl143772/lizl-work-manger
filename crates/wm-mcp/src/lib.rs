@@ -20,6 +20,7 @@ pub struct McpHandler {
     service: Arc<WorkManagerService>,
     server_name: String,
     server_version: String,
+    direct_mode: bool,
 }
 
 impl McpHandler {
@@ -28,7 +29,23 @@ impl McpHandler {
             service,
             server_name: "lizl-work-manager".into(),
             server_version: env!("CARGO_PKG_VERSION").into(),
+            direct_mode: false,
         }
+    }
+
+    /// 直连本地 SQLite 的 stdio MCP 模式：默认开放本地任务与 Agent 看板写工具，
+    /// 且不强制要求调用方先传 data_space_id / expected_generation（若传入仍会校验）。
+    pub fn new_direct(service: Arc<WorkManagerService>) -> Self {
+        Self {
+            service,
+            server_name: "lizl-work-manager".into(),
+            server_version: env!("CARGO_PKG_VERSION").into(),
+            direct_mode: true,
+        }
+    }
+
+    pub fn is_direct(&self) -> bool {
+        self.direct_mode
     }
 
     pub fn service(&self) -> &Arc<WorkManagerService> {
@@ -90,9 +107,15 @@ impl McpHandler {
         let result = match method {
             "initialize" => Ok(self.initialize(&params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({
-                "tools": tools::tool_definitions(&self.service.mcp_config().permissions)
-            })),
+            "tools/list" => {
+                let mut perms = self.service.mcp_config().permissions;
+                if self.direct_mode {
+                    perms.tasks_write_local = true;
+                }
+                Ok(json!({
+                    "tools": tools::tool_definitions(&perms)
+                }))
+            }
             "tools/call" => self.tools_call(&params),
             "resources/list" => Ok(json!({"resources": []})),
             "resources/read" => self.resources_read(&params),

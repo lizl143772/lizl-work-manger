@@ -17,9 +17,11 @@ import StatsView from './components/StatsView.vue';
 import SettingsView from './components/SettingsView.vue';
 import PasswordView from './components/PasswordView.vue';
 import SyncView from './components/SyncView.vue';
+import AgentBoardView from './components/AgentBoardView.vue';
+import MyTodoView from './components/MyTodoView.vue';
 import TaskDetailDrawer from './components/TaskDetailDrawer.vue';
 import GlobalOverlays from './components/GlobalOverlays.vue';
-import { CheckCircle2, ListTodo, CalendarDays, Trash2, BarChart3, Settings, KeyRound, CloudDownload } from 'lucide-vue-next';
+import { CheckCircle2, ListTodo, CalendarDays, Trash2, BarChart3, Settings, KeyRound, CloudDownload, Bot, UserCheck } from 'lucide-vue-next';
 
 const projectStore = useProjectStore();
 const taskStore = useTaskStore();
@@ -111,6 +113,8 @@ onBeforeUnmount(() => {
               <Settings v-else-if="projectStore.isSettingsView" class="w-5 h-5" />
               <KeyRound v-else-if="projectStore.isPasswordsView" class="w-5 h-5" />
               <CloudDownload v-else-if="projectStore.isSyncView" class="w-5 h-5" />
+              <Bot v-else-if="projectStore.isAgentBoardView" class="w-5 h-5" />
+              <UserCheck v-else-if="projectStore.isMyTodoView" class="w-5 h-5" />
               <ListTodo v-else class="w-5 h-5" />
             </div>
             <h1 class="text-2xl font-bold tracking-tight text-slate-800">{{ projectStore.currentViewName }}</h1>
@@ -145,6 +149,16 @@ onBeforeUnmount(() => {
         <!-- 禅道同步中心 -->
         <main v-else-if="projectStore.isSyncView" class="flex-1 overflow-hidden flex flex-col bg-slate-50/30">
           <SyncView />
+        </main>
+
+        <!-- Agent 看板 -->
+        <main v-else-if="projectStore.isAgentBoardView" class="flex-1 overflow-hidden flex flex-col bg-slate-50/30">
+          <AgentBoardView />
+        </main>
+
+        <!-- 我的待办 -->
+        <main v-else-if="projectStore.isMyTodoView" class="flex-1 overflow-hidden flex flex-col bg-slate-50/30">
+          <MyTodoView />
         </main>
 
         <!-- Task List Area -->

@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod integration;
 pub mod password;
 pub mod project;

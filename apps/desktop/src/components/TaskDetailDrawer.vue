@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
-import type { Task, TaskStatus, TaskUpdateInput, TaskContentView, TaskContentAttachment } from '../types/task';
+import type { Task, TaskStatus, TaskUpdateInput, TaskContentView, TaskContentAttachment, TaskActivity } from '../types/task';
+import { stageLabel } from '../types/task';
 import { useTaskStore } from '../stores/taskStore';
 import { useUiStore } from '../stores/uiStore';
 import { useProjectStore } from '../stores/projectStore';
@@ -15,6 +16,7 @@ import PublishTaskDialog from './PublishTaskDialog.vue';
 import {
   Circle, PlayCircle, CheckCircle2, X, Calendar, Flag, Trash2, Clock, FolderInput,
   Link2, CloudUpload, StickyNote, Search, ExternalLink, BookOpen, Pencil, Image as ImageIcon,
+  Bot, Activity, Tag,
 } from 'lucide-vue-next';
 import Vditor from 'vditor';
 import 'vditor/dist/index.css';
@@ -27,17 +29,19 @@ const uiStore = useUiStore();
 const projectStore = useProjectStore();
 const integrationStore = useIntegrationStore();
 
-/** 抽屉里展示的任务；任务被删掉后自动关闭抽屉 */
+/** 抽屉里展示的任务；优先用列表里的最新对象，非列表视图（看板/我的待办）则用 fullTask */
 const task = computed<Task | null>(() => {
   if (!props.taskId) return null;
-  return taskStore.tasks.find(t => t.id === props.taskId) ?? null;
+  const fromList = taskStore.tasks.find(t => t.id === props.taskId);
+  if (fromList) return fromList;
+  if (fullTask.value?.id === props.taskId) return fullTask.value;
+  return null;
 });
 
 watch(
   () => props.taskId,
   (id) => {
-    if (id && !taskStore.tasks.some(t => t.id === id)) {
-      // 任务已不在列表里（例如被删除），直接关掉抽屉
+    if (id && projectStore.isTaskListView && taskStore.tasks.length > 0 && !taskStore.tasks.some(t => t.id === id)) {
       emit('close');
     }
   }
@@ -45,24 +49,45 @@ watch(
 
 const close = () => emit('close');
 
-// ---------- 全量详情 / 附件 ----------
+// ---------- 全量详情 / 附件 / 活动时间线 ----------
 // 列表只返回摘要（附件为 null），抽屉打开时按需取全量附件，避免列表携带大字段。
 
 const fullTask = ref<Task | null>(null);
 const noteBuffer = ref('');
+const activities = ref<TaskActivity[]>([]);
 
 async function loadFullTask() {
-  const id = task.value?.id;
+  const id = props.taskId;
   if (!id) {
     fullTask.value = null;
+    activities.value = [];
     return;
   }
   try {
-    const loaded = await api.getTask(id);
+    const [loaded, acts] = await Promise.all([
+      api.getTask(id),
+      api.listTaskActivities(id, 100).catch(() => [] as TaskActivity[]),
+    ]);
+    if (props.taskId !== id) return;
     fullTask.value = loaded;
     noteBuffer.value = loaded.personal_note ?? '';
+    activities.value = acts;
+    editTitle.value = loaded.title;
   } catch {
     fullTask.value = null;
+    activities.value = [];
+  }
+}
+
+function activityKindLabel(kind: string): string {
+  switch (kind) {
+    case 'claim': return '认领';
+    case 'stage': return '阶段';
+    case 'progress': return '进度';
+    case 'log': return '日志';
+    case 'request_owner': return '请求确认';
+    case 'complete': return '完成';
+    default: return kind;
   }
 }
 
@@ -246,7 +271,7 @@ function resetZentaoImages() {
 // immediate 回调在 setup 期间同步执行，提前注册会命中这些 const 的暂时性死区（TDZ），
 // 导致 TaskDetailDrawer 整个 setup 失败、抽屉无法打开。
 watch(
-  () => task.value?.id,
+  () => props.taskId,
   (id, oldId) => {
     noteBuffer.value = task.value?.personal_note ?? '';
     if (id !== oldId) {
@@ -619,8 +644,13 @@ watch(mode, (m) => {
   else destroyVditor();
 });
 
+function onDataVersion() {
+  loadFullTask();
+}
+
 onMounted(async () => {
   window.addEventListener('keydown', onKeydown);
+  window.addEventListener('wm:data-version', onDataVersion);
   await integrationStore.loadConfig().catch(() => {});
   await integrationStore.loadOperations().catch(() => {});
   if (!bindSiteId.value) bindSiteId.value = integrationStore.defaultSite?.id || '';
@@ -628,6 +658,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown);
+  window.removeEventListener('wm:data-version', onDataVersion);
   // 卸载前把还没落库的描述存下来
   saveDescription();
   destroyVditor();
@@ -744,6 +775,32 @@ onBeforeUnmount(() => {
                 <span v-if="!task.due_date && !task.started_at && !task.completed_at" class="text-slate-300">
                   尚未记录时间
                 </span>
+              </div>
+            </div>
+
+            <!-- Agent / 负责人 / 阶段 / 进度 -->
+            <div class="rounded-xl border border-slate-100 bg-slate-50/60 px-3 py-2.5 space-y-2">
+              <div class="flex items-center gap-2 flex-wrap text-[12px]">
+                <Bot class="w-3.5 h-3.5 text-blue-500" />
+                <span class="text-slate-500">负责人</span>
+                <span class="px-2 py-0.5 rounded-md bg-white border border-slate-200 font-medium text-slate-700">
+                  {{ task.assignee || 'me' }}
+                </span>
+                <span v-if="task.stage" class="px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-600 font-medium">
+                  {{ stageLabel(task.stage) }}
+                </span>
+                <span v-if="task.external_ref" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-slate-200 text-slate-500 text-[11px]">
+                  <Tag class="w-3 h-3" />
+                  {{ task.external_ref }}
+                </span>
+                <span class="ml-auto text-[11px] font-medium text-slate-600">{{ task.progress ?? 0 }}%</span>
+              </div>
+              <div class="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                <div
+                  class="h-full rounded-full transition-all duration-300"
+                  :class="task.stage === 'waiting_owner' ? 'bg-amber-500' : 'bg-blue-500'"
+                  :style="{ width: `${task.progress ?? 0}%` }"
+                ></div>
               </div>
             </div>
 
@@ -1036,6 +1093,32 @@ onBeforeUnmount(() => {
 
             <!-- 子任务 -->
             <SubtaskSection :parent-id="task.id" />
+
+            <!-- 活动时间线 -->
+            <div class="space-y-2 pt-1">
+              <div class="flex items-center gap-1.5 text-[12px] font-semibold text-slate-600">
+                <Activity class="w-3.5 h-3.5 text-slate-400" />
+                <span>活动时间线 ({{ activities.length }})</span>
+              </div>
+              <div v-if="activities.length === 0" class="text-xs text-slate-400">
+                暂无 Bot 或操作活动记录
+              </div>
+              <div v-else class="space-y-2.5 pl-2 border-l-2 border-slate-100">
+                <div v-for="act in activities" :key="act.id" class="relative pl-3 text-xs">
+                  <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                    <div class="flex items-center gap-1.5">
+                      <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-medium">
+                        {{ activityKindLabel(act.kind) }}
+                      </span>
+                      <span class="font-medium text-slate-700">{{ act.actor }}</span>
+                      <span v-if="act.progress !== null" class="text-blue-600">{{ act.progress }}%</span>
+                    </div>
+                    <span>{{ formatDate(act.created_at) }}</span>
+                  </div>
+                  <p v-if="act.message" class="text-slate-700 mt-0.5 whitespace-pre-wrap">{{ act.message }}</p>
+                </div>
+              </div>
+            </div>
           </div>
 
           <!-- 底部操作 -->

@@ -434,6 +434,14 @@ impl WorkManagerService {
         Self::open_with_registry(path, adapter, None)
     }
 
+    /// 仅打开已存在的数据库（不含 SQLITE_OPEN_CREATE），防止失效路径在检查与打开之间新建空库。
+    pub fn open_existing<P: AsRef<Path>>(
+        path: P,
+        adapter: Arc<dyn ZenTaoAdapter>,
+    ) -> ServiceResult<Self> {
+        Self::open_with_registry_and_create(path, adapter, None, false, false)
+    }
+
     pub fn open_with_registry<P: AsRef<Path>>(
         path: P,
         adapter: Arc<dyn ZenTaoAdapter>,
@@ -450,6 +458,22 @@ impl WorkManagerService {
         registry_path: Option<PathBuf>,
         allow_clone_new_identity: bool,
     ) -> ServiceResult<Self> {
+        Self::open_with_registry_and_create(
+            path,
+            adapter,
+            registry_path,
+            allow_clone_new_identity,
+            true,
+        )
+    }
+
+    fn open_with_registry_and_create<P: AsRef<Path>>(
+        path: P,
+        adapter: Arc<dyn ZenTaoAdapter>,
+        registry_path: Option<PathBuf>,
+        allow_clone_new_identity: bool,
+        create: bool,
+    ) -> ServiceResult<Self> {
         let path = normalize_path(path.as_ref());
         let plan = plan_target(
             registry_path.as_deref(),
@@ -460,7 +484,7 @@ impl WorkManagerService {
         )?;
 
         // 先打开但不恢复中断状态：克隆重置需要看到原始 sending/running。
-        let mut state = Self::open_space(&path, false)?;
+        let mut state = Self::open_space_with_create(&path, false, create)?;
         let actual_clone =
             registry_conflict_at(registry_path.as_deref(), &state.space_id, &path).is_some();
         let needs_reset = plan.clone || actual_clone;
@@ -511,8 +535,16 @@ impl WorkManagerService {
     }
 
     fn open_space(path: &Path, recover: bool) -> ServiceResult<DataSpace> {
+        Self::open_space_with_create(path, recover, true)
+    }
+
+    fn open_space_with_create(
+        path: &Path,
+        recover: bool,
+        create: bool,
+    ) -> ServiceResult<DataSpace> {
         let path = normalize_path(path);
-        let db = Database::new(&path)?;
+        let db = Database::open_with_options(&path, create)?;
         if recover {
             // 打开旧库时恢复中断状态：不假装旧作业还在运行。
             let _ = db.recover_interrupted_outbox();
@@ -1034,6 +1066,94 @@ impl WorkManagerService {
         to: &str,
     ) -> ServiceResult<Vec<crate::models::task::DailyActivity>> {
         self.with_db(|db| db.get_daily_activity(from, to))
+    }
+
+    // ---------- Agent 看板与活动时间线 ----------
+
+    pub fn data_version(&self) -> ServiceResult<i64> {
+        self.with_db(|db| db.data_version())
+    }
+
+    pub fn list_agents(&self) -> ServiceResult<Vec<crate::models::agent::AgentInfo>> {
+        self.with_db(|db| db.list_agents())
+    }
+
+    pub fn get_agent(&self, name: &str) -> ServiceResult<crate::models::agent::AgentInfo> {
+        self.with_db(|db| db.get_agent(name))
+    }
+
+    pub fn list_task_activities(
+        &self,
+        task_id: &str,
+        limit: Option<u32>,
+    ) -> ServiceResult<Vec<crate::models::agent::TaskActivity>> {
+        self.with_db(|db| db.list_task_activities(task_id, limit))
+    }
+
+    pub fn list_agent_activities(
+        &self,
+        agent: &str,
+        limit: Option<u32>,
+    ) -> ServiceResult<Vec<crate::models::agent::TaskActivity>> {
+        self.with_db(|db| db.list_agent_activities(agent, limit))
+    }
+
+    pub fn list_my_todo_tasks(&self) -> ServiceResult<Vec<Task>> {
+        self.with_db(|db| db.list_my_todo_tasks())
+    }
+
+    pub fn upsert_agent_heartbeat(
+        &self,
+        input: crate::models::agent::HeartbeatInput,
+    ) -> ServiceResult<crate::models::agent::AgentInfo> {
+        let info = self.with_db(|db| db.upsert_agent_heartbeat(input))?;
+        self.notify_changed("agent-heartbeat");
+        Ok(info)
+    }
+
+    pub fn claim_task(
+        &self,
+        input: crate::models::agent::ClaimTaskInput,
+    ) -> ServiceResult<Task> {
+        let task = self.with_db(|db| db.claim_task(input))?;
+        self.notify_changed("task-claim");
+        Ok(task)
+    }
+
+    pub fn update_progress(
+        &self,
+        input: crate::models::agent::UpdateProgressInput,
+    ) -> ServiceResult<Task> {
+        let task = self.with_db(|db| db.update_progress(input))?;
+        self.notify_changed("task-progress");
+        Ok(task)
+    }
+
+    pub fn log_activity(
+        &self,
+        input: crate::models::agent::LogActivityInput,
+    ) -> ServiceResult<crate::models::agent::TaskActivity> {
+        let activity = self.with_db(|db| db.log_activity(input))?;
+        self.notify_changed("task-activity");
+        Ok(activity)
+    }
+
+    pub fn request_owner(
+        &self,
+        input: crate::models::agent::RequestOwnerInput,
+    ) -> ServiceResult<Task> {
+        let task = self.with_db(|db| db.request_owner(input))?;
+        self.notify_changed("task-request-owner");
+        Ok(task)
+    }
+
+    pub fn complete_task_by_agent(
+        &self,
+        input: crate::models::agent::CompleteTaskInput,
+    ) -> ServiceResult<Task> {
+        let task = self.with_db(|db| db.complete_task(input))?;
+        self.notify_changed("task-complete");
+        Ok(task)
     }
 
     // ---------- 任务写接口（页面与 MCP 共用） ----------
@@ -1785,6 +1905,7 @@ mod r3_toctou_tests {
                     description: None,
                     priority: None,
                     parent_id: None,
+                    ..Default::default()
                 },
                 None,
                 Some(&space_for_create),

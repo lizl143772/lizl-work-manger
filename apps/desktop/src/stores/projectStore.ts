@@ -4,11 +4,13 @@ import { api } from '../lib/api';
 import type { Project, TaskCountsSummary } from '../types/task';
 
 /** 非任务列表视图：这些视图有自己的主区组件，不加载任务列表 */
-const NON_TASK_VIEWS = ['calendar', 'trash', 'stats', 'settings', 'passwords', 'sync'];
+const NON_TASK_VIEWS = ['calendar', 'trash', 'stats', 'settings', 'passwords', 'sync', 'agent_board', 'my_todo'];
 
 /** 系统视图的展示名 */
 const SYSTEM_VIEW_NAMES: Record<string, string> = {
   inbox: '待办列表',
+  my_todo: '我的待办',
+  agent_board: 'Agent 看板',
   completed: '已完成',
   calendar: '日历',
   trash: '回收站',
@@ -33,6 +35,8 @@ export const useProjectStore = defineStore('project', () => {
   const isSettingsView = computed(() => currentViewId.value === 'settings');
   const isPasswordsView = computed(() => currentViewId.value === 'passwords');
   const isSyncView = computed(() => currentViewId.value === 'sync');
+  const isAgentBoardView = computed(() => currentViewId.value === 'agent_board');
+  const isMyTodoView = computed(() => currentViewId.value === 'my_todo');
 
   /** 主区是否渲染任务列表（待办列表 / 已完成 / 某个项目） */
   const isTaskListView = computed(() => !NON_TASK_VIEWS.includes(currentViewId.value));
@@ -93,6 +97,8 @@ export const useProjectStore = defineStore('project', () => {
     isSettingsView,
     isPasswordsView,
     isSyncView,
+    isAgentBoardView,
+    isMyTodoView,
     isTaskListView,
     currentViewName,
     currentViewActualId,

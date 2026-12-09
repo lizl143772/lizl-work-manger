@@ -78,6 +78,29 @@ pub struct Task {
     /// 与 MCP `wm_get_task` 同源；markdown/plain 直接使用 description）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description_markdown: Option<String>,
+    /// 负责人："me" 或 Bot 名，默认 "me"
+    #[serde(default = "default_assignee")]
+    pub assignee: String,
+    /// 来源：me / zentao / agent
+    #[serde(default = "default_source")]
+    pub source: String,
+    /// 进度：0-100
+    #[serde(default)]
+    pub progress: i32,
+    /// 阶段：planning / developing / testing / reviewing / waiting_owner / done
+    #[serde(default)]
+    pub stage: Option<String>,
+    /// 外部引用（Orca item 号、PR 链接等）
+    #[serde(default)]
+    pub external_ref: Option<String>,
+}
+
+fn default_assignee() -> String {
+    "me".to_string()
+}
+
+fn default_source() -> String {
+    "me".to_string()
 }
 
 /// 区分「键没传」与「显式传了 null」：serde 默认会把两者都收成 `None`，
@@ -123,9 +146,17 @@ pub struct TaskUpdateInput {
     /// 乐观并发：传入时必须与当前 revision 一致，否则返回 STALE_REVISION。
     #[serde(default)]
     pub expected_revision: Option<i64>,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub progress: Option<i32>,
+    #[serde(default, deserialize_with = "de_nullable")]
+    pub stage: Option<Option<String>>,
+    #[serde(default, deserialize_with = "de_nullable")]
+    pub external_ref: Option<Option<String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CreateTaskInput {
     pub title: String,
     pub project_id: Option<String>,
@@ -133,6 +164,16 @@ pub struct CreateTaskInput {
     pub priority: Option<u8>,
     /// 父任务 id：传了就是子任务（自动继承父任务的项目），不传就是顶层任务
     pub parent_id: Option<String>,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub progress: Option<i32>,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub external_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -162,6 +203,15 @@ pub struct TaskQuery {
     pub site_id: Option<String>,
     /// 只看某个远端原始状态（wait/doing/done/pause/cancel/closed...）。
     pub remote_state: Option<String>,
+    /// 按负责人过滤（"me" 或 Bot 名）。
+    #[serde(default)]
+    pub assignee: Option<String>,
+    /// 按阶段过滤。
+    #[serde(default)]
+    pub stage: Option<String>,
+    /// 按来源过滤（me / zentao / agent）。
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 /// 日历格内缩略展示用的一条任务摘要（不含正文与附件）

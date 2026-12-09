@@ -575,5 +575,51 @@ pub fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    if version < 17 {
+        // AI Bot 可操作 + 实时看板：
+        // - tasks 增加 assignee / source / progress / stage / external_ref；
+        // - 新增 agents 表记录 Bot 状态与心跳；
+        // - 新增 task_activity 表记录任务操作时间线。
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "
+            ALTER TABLE tasks ADD COLUMN assignee TEXT NOT NULL DEFAULT 'me';
+            ALTER TABLE tasks ADD COLUMN source TEXT NOT NULL DEFAULT 'me';
+            ALTER TABLE tasks ADD COLUMN progress INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE tasks ADD COLUMN stage TEXT;
+            ALTER TABLE tasks ADD COLUMN external_ref TEXT;
+
+            CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON tasks(assignee);
+            CREATE INDEX IF NOT EXISTS idx_tasks_stage ON tasks(stage);
+
+            CREATE TABLE IF NOT EXISTS agents (
+                name TEXT PRIMARY KEY,
+                role TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'idle',
+                current_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+                last_heartbeat_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS task_activity (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                actor TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                message TEXT,
+                progress INTEGER,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_task_activity_task_created
+            ON task_activity(task_id, created_at);
+
+            INSERT INTO schema_migrations (version) VALUES (17);
+            ",
+        )?;
+        tx.commit()?;
+    }
+
     Ok(())
 }

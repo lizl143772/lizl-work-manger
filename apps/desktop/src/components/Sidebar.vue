@@ -4,7 +4,7 @@ import { useProjectStore } from '../stores/projectStore';
 import { useTaskStore } from '../stores/taskStore';
 import { useUiStore } from '../stores/uiStore';
 import { useSettingsStore, type SidebarTab } from '../stores/settingsStore';
-import { Inbox, Briefcase, User, CheckCircle, Plus, Trash2, Hash, Book, Star, Home, Code, Coffee, ShoppingCart, Check, Pencil, CalendarDays, LayoutGrid, BarChart3, Settings, KeyRound, CloudDownload } from 'lucide-vue-next';
+import { Inbox, Briefcase, User, CheckCircle, Plus, Trash2, Hash, Book, Star, Home, Code, Coffee, ShoppingCart, Check, Pencil, CalendarDays, LayoutGrid, BarChart3, Settings, KeyRound, CloudDownload, Bot, UserCheck } from 'lucide-vue-next';
 import type { Project } from '../types/task';
 
 const projectStore = useProjectStore();
@@ -159,6 +159,28 @@ const confirmDelete = async (id: string) => {
 
       <!-- System Views -->
       <div class="space-y-1.5">
+        <button 
+          @click="selectProject('my_todo')"
+          :class="['w-full flex items-center px-3 py-2.5 rounded-xl text-[14px] transition-all duration-200 group', 
+                   projectStore.currentViewId === 'my_todo' 
+                     ? 'bg-white text-amber-600 shadow-sm font-semibold' 
+                     : 'text-slate-600 hover:bg-slate-200/50 hover:text-slate-900']"
+        >
+          <UserCheck class="w-4 h-4 mr-3" :class="projectStore.currentViewId === 'my_todo' ? 'text-amber-600' : 'text-slate-400 group-hover:text-amber-500'" />
+          <span class="flex-1 text-left">我的待办</span>
+        </button>
+
+        <button 
+          @click="selectProject('agent_board')"
+          :class="['w-full flex items-center px-3 py-2.5 rounded-xl text-[14px] transition-all duration-200 group', 
+                   projectStore.currentViewId === 'agent_board' 
+                     ? 'bg-white text-indigo-600 shadow-sm font-semibold' 
+                     : 'text-slate-600 hover:bg-slate-200/50 hover:text-slate-900']"
+        >
+          <Bot class="w-4 h-4 mr-3" :class="projectStore.currentViewId === 'agent_board' ? 'text-indigo-600' : 'text-slate-400 group-hover:text-indigo-500'" />
+          <span class="flex-1 text-left">Agent 看板</span>
+        </button>
+
         <button 
           @click="selectProject('inbox')"
           :class="['w-full flex items-center px-3 py-2.5 rounded-xl text-[14px] transition-all duration-200 group', 

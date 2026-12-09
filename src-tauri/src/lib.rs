@@ -85,8 +85,14 @@ pub fn default_db_path(app: &tauri::AppHandle) -> PathBuf {
     }
 }
 
-/// 启动时使用的数据库路径：用户配置的优先，其次默认位置。
+/// 启动时使用的数据库路径：环境变量 `WM_DB_PATH` > 用户配置的 `db_path.txt` > 默认位置。
 fn resolve_db_path(app: &tauri::AppHandle) -> (PathBuf, Option<String>) {
+    if let Some(env_val) = std::env::var_os("WM_DB_PATH") {
+        let p = PathBuf::from(env_val);
+        if !p.as_os_str().is_empty() {
+            return (p, None);
+        }
+    }
     if let Some(configured) = config::load_db_path(app) {
         if configured.exists() {
             return (configured, None);
@@ -202,6 +208,40 @@ pub fn run() {
                 let _ = handle.emit("wm:data-changed", reason.to_string());
             }));
 
+            let shutdown = Arc::new(AtomicBool::new(false));
+
+            // 外部进程（如独立 wm CLI / wm mcp）写入检测：每 2 秒检查 PRAGMA data_version，
+            // 只有其他连接修改了数据库才递增，避免高频全量重查；切库时按 generation 重建基线，
+            // 并复用 shutdown 信号在应用退出时干净结束。
+            {
+                let watch_service = service.clone();
+                let watch_handle = app.handle().clone();
+                let watch_shutdown = shutdown.clone();
+                std::thread::spawn(move || {
+                    let (_, mut last_gen) = watch_service.space_identity();
+                    let mut last_ver = watch_service.data_version().unwrap_or(0);
+                    loop {
+                        std::thread::sleep(Duration::from_secs(2));
+                        if watch_shutdown.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let (_, cur_gen) = watch_service.space_identity();
+                        if cur_gen != last_gen {
+                            last_gen = cur_gen;
+                            last_ver = watch_service.data_version().unwrap_or(0);
+                            let _ = watch_handle.emit("wm:data-changed", "data-space-changed");
+                            continue;
+                        }
+                        if let Ok(ver) = watch_service.data_version() {
+                            if ver != last_ver {
+                                last_ver = ver;
+                                let _ = watch_handle.emit("wm:data-changed", "external-db-write");
+                            }
+                        }
+                    }
+                });
+            }
+
             let app_mode = if cfg!(debug_assertions) {
                 "development".to_string()
             } else {
@@ -250,7 +290,6 @@ pub fn run() {
                 instance_id: Some(instance_id.clone()),
             });
 
-            let shutdown = Arc::new(AtomicBool::new(false));
             let handler = Arc::new(McpHandler::new(service.clone()));
             match wm_mcp::http::start(
                 handler,
@@ -330,6 +369,10 @@ pub fn run() {
             commands::task_cmd::purge_deleted_tasks,
             commands::task_cmd::purge_expired_deleted_tasks,
             commands::task_cmd::get_task_stats,
+            commands::task_cmd::list_agents,
+            commands::task_cmd::list_task_activities,
+            commands::task_cmd::list_agent_activities,
+            commands::task_cmd::list_my_todo_tasks,
             commands::project_cmd::list_projects,
             commands::project_cmd::create_project,
             commands::project_cmd::update_project,
